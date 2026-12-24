@@ -4,6 +4,8 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::sources::MissingSources;
+
 pub const KIND_SIMILAR: &str = "similar";
 pub const KIND_ENRICH: &str = "enrich";
 pub const KINDS: [&str; 2] = [KIND_SIMILAR, KIND_ENRICH];
@@ -53,11 +55,21 @@ pub async fn claim(pool: &PgPool, skip: &[&str]) -> anyhow::Result<Option<Job>> 
     .await?)
 }
 
-pub async fn complete(pool: &PgPool, job: &Job) -> anyhow::Result<()> {
+/// Marks the job done. With sources missing, `last_error` says why and `run_after` holds the
+/// time from which [`latest`] reports a retry as due.
+pub async fn complete(
+    pool: &PgPool,
+    job: &Job,
+    missing: Option<&MissingSources>,
+) -> anyhow::Result<()> {
     sqlx::query(
-        "UPDATE jobs SET status = 'done', last_error = NULL, updated_at = now() WHERE id = $1",
+        "UPDATE jobs SET status = 'done', last_error = $2, updated_at = now(),
+                run_after = now() + make_interval(secs => $3)
+         WHERE id = $1",
     )
     .bind(job.id)
+    .bind(missing.map(|m| m.errors.as_str()))
+    .bind(missing.map_or(0.0, |m| m.retry_in.as_secs_f64()))
     .execute(pool)
     .await?;
     Ok(())
@@ -86,21 +98,6 @@ pub async fn fail(pool: &PgPool, job: &Job, error: &str) -> anyhow::Result<()> {
         .await?;
     }
     Ok(())
-}
-
-/// Status of the newest job of this kind for the artist, if any.
-pub async fn latest_status(
-    pool: &PgPool,
-    kind: &str,
-    mbid: Uuid,
-) -> anyhow::Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT status FROM jobs WHERE kind = $1 AND mbid = $2 ORDER BY id DESC LIMIT 1",
-    )
-    .bind(kind)
-    .bind(mbid)
-    .fetch_optional(pool)
-    .await?)
 }
 
 /// Puts the job back without using up an attempt, to run again after `delay`.
@@ -153,14 +150,23 @@ pub async fn stats(pool: &PgPool) -> anyhow::Result<Vec<QueueStat>> {
     .await?)
 }
 
-/// Newest job of this kind for the artist, with its age in seconds.
-pub async fn latest(
-    pool: &PgPool,
-    kind: &str,
-    mbid: Uuid,
-) -> anyhow::Result<Option<(String, f64)>> {
+/// The newest job of one kind for an artist, and whether an earlier one finished.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Latest {
+    pub status: String,
+    pub age_secs: f64,
+    /// The job is done but missed a source, and that source may be asked again.
+    pub retry_due: bool,
+    /// Age of the newest job that is done. It can be older than this job.
+    pub done_age_secs: Option<f64>,
+}
+
+pub async fn latest(pool: &PgPool, kind: &str, mbid: Uuid) -> anyhow::Result<Option<Latest>> {
     Ok(sqlx::query_as(
-        "SELECT status, EXTRACT(EPOCH FROM now() - updated_at)::float8
+        "SELECT status, EXTRACT(EPOCH FROM now() - updated_at)::float8 AS age_secs,
+                status = 'done' AND last_error IS NOT NULL AND run_after <= now() AS retry_due,
+                (SELECT EXTRACT(EPOCH FROM now() - max(updated_at))::float8 FROM jobs
+                 WHERE kind = $1 AND mbid = $2 AND status = 'done') AS done_age_secs
          FROM jobs WHERE kind = $1 AND mbid = $2 ORDER BY id DESC LIMIT 1",
     )
     .bind(kind)

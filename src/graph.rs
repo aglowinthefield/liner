@@ -12,7 +12,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use crate::{artist::model::get_artist, musicbrainz, similar::model as similar, AppState};
+use crate::{
+    artist::model::get_artist,
+    musicbrainz,
+    similar::model as similar,
+    sources::{lastfm, Attribution},
+    AppState,
+};
 
 const MAX_DEPTH: u32 = 3;
 
@@ -46,6 +52,8 @@ pub struct Graph {
     pub status: similar::SimilarStatus,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// Sources to credit, with a link, wherever you show this graph.
+    pub attribution: Vec<Attribution>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -56,6 +64,7 @@ struct EdgeRow {
     score: f64,
     kind: String,
     reason: Option<String>,
+    sources: Vec<String>,
 }
 
 #[utoipa::path(
@@ -99,7 +108,8 @@ async fn build(
     depth: u32,
     limit: i64,
 ) -> anyhow::Result<Graph> {
-    let mut nodes: BTreeMap<Uuid, String> = BTreeMap::from([(root, root_name)]);
+    let mut uses_lastfm = false;
+    let mut nodes: BTreeMap<Uuid, String> = BTreeMap::from([(root, root_name.clone())]);
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut visited: HashSet<Uuid> = HashSet::new();
     let mut frontier = vec![root];
@@ -110,7 +120,7 @@ async fn build(
             break;
         }
         let rows: Vec<EdgeRow> = sqlx::query_as(
-            "SELECT from_mbid, to_mbid, to_name, score, kind, reason FROM (
+            "SELECT from_mbid, to_mbid, to_name, score, kind, reason, sources FROM (
                  SELECT *, row_number() OVER (PARTITION BY from_mbid ORDER BY score DESC, to_mbid) AS rn
                  FROM similar_edges WHERE from_mbid = ANY($1)
              ) ranked WHERE rn <= $2 ORDER BY from_mbid, rn",
@@ -122,6 +132,7 @@ async fn build(
 
         let mut next = Vec::new();
         for r in rows {
+            uses_lastfm |= r.sources.iter().any(|source| source == "lastfm");
             nodes.entry(r.to_mbid).or_insert(r.to_name);
             next.push(r.to_mbid);
             edges.push(GraphEdge {
@@ -141,13 +152,10 @@ async fn build(
         // The root has no ranked edges. Start a job, and report whether one is on the way.
         similar::request(state, root).await;
         let has_candidates = !similar::load_candidates(state, root).await?.is_empty();
-        match crate::jobs::latest_status(&state.pool, crate::jobs::KIND_SIMILAR, root)
-            .await?
-            .as_deref()
-        {
-            Some("done") | Some("failed") => similar::SimilarStatus::Candidates,
-            _ if has_candidates => similar::SimilarStatus::Candidates,
-            _ => similar::SimilarStatus::Pending,
+        if has_candidates {
+            similar::SimilarStatus::Candidates
+        } else {
+            similar::status_without_candidates(state, root).await?
         }
     };
 
@@ -159,5 +167,9 @@ async fn build(
             .map(|(mbid, name)| GraphNode { mbid, name })
             .collect(),
         edges,
+        attribution: uses_lastfm
+            .then(|| lastfm::attribution(&root_name, None))
+            .into_iter()
+            .collect(),
     })
 }

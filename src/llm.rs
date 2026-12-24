@@ -78,7 +78,7 @@ impl Llm {
             Err(e) => {
                 metrics::counter!("liner_llm_requests_total", "outcome" => "network_error")
                     .increment(1);
-                return Err(e.into());
+                return Err(e.without_url().into());
             }
         };
         let status = resp.status();
@@ -90,14 +90,19 @@ impl Llm {
             "error"
         };
         metrics::counter!("liner_llm_requests_total", "outcome" => outcome).increment(1);
+        // The body of a 401 can quote part of the key.
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!("llm returned {status}");
+        }
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            let text = text.replace(&self.api_key, "[key]");
             anyhow::bail!(
                 "llm returned {status}: {}",
                 text.chars().take(300).collect::<String>()
             );
         }
-        let reply: Value = resp.json().await?;
+        let reply: Value = resp.json().await.map_err(|e| e.without_url())?;
         let content = reply["choices"][0]["message"]["content"]
             .as_str()
             .context("llm reply has no content")?;

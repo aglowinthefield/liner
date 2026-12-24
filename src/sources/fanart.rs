@@ -9,6 +9,7 @@ pub struct Fanart {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    gate: super::Gate,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +40,7 @@ impl Fanart {
             client: super::http_client(4),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            gate: Default::default(),
         }
     }
 
@@ -48,6 +50,10 @@ impl Fanart {
 
     /// Returns the first image of each kind that fanart.tv has for the artist.
     pub async fn artist_images(&self, mbid: Uuid) -> Result<Vec<FanartImage>> {
+        self.gate.run(self.fetch_artist_images(mbid)).await
+    }
+
+    async fn fetch_artist_images(&self, mbid: Uuid) -> Result<Vec<FanartImage>> {
         let request = self
             .client
             .get(format!("{}/v3/music/{mbid}", self.base_url))
@@ -56,7 +62,8 @@ impl Fanart {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(vec![]);
         }
-        let body: Response = resp.error_for_status()?.json().await?;
+        super::check_status("fanart", resp.status())?;
+        let body: Response = super::read_json(resp).await?;
         let mut out = Vec::new();
         for (kind, entries) in [
             ("primary", body.artistthumb),

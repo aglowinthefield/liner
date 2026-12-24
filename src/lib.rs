@@ -9,6 +9,7 @@ pub mod graph;
 pub mod health;
 pub mod jobs;
 pub mod label;
+pub mod lastfm_cap;
 pub mod llm;
 pub mod metrics;
 pub mod musicbrainz;
@@ -69,6 +70,7 @@ pub struct AppState {
         label::model::LabelReleaseArtist,
         release_group::model::ReleaseGroupDetail,
         release_group::model::ReleaseGroupResponse,
+        sources::Attribution,
         sources::coverart::Cover,
         similar::model::SimilarResponse,
         similar::model::SimilarArtist,

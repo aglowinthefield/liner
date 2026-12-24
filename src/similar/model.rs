@@ -6,7 +6,11 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::rerank;
-use crate::{jobs, AppState};
+use crate::{
+    jobs,
+    sources::{self, Attribution, MissingSources},
+    AppState,
+};
 
 const CANDIDATES_MAX_AGE_DAYS: i32 = 7;
 const REQUEST_RETRY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -43,6 +47,8 @@ pub struct SimilarResponse {
     pub name: String,
     pub status: SimilarStatus,
     pub similar: Vec<SimilarArtist>,
+    /// Sources to credit, with a link, wherever you show this answer.
+    pub attribution: Vec<Attribution>,
 }
 
 /// One similar artist merged across sources.
@@ -124,6 +130,10 @@ pub async fn lookup(
     mbid: Uuid,
     limit: usize,
 ) -> Result<(SimilarStatus, Vec<SimilarArtist>)> {
+    let latest = jobs::latest(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
+    if latest.as_ref().is_some_and(|l| l.retry_due) {
+        jobs::enqueue(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
+    }
     let edges = load_edges(state, mbid, limit as i64).await?;
     if !edges.is_empty() {
         return Ok((SimilarStatus::Ready, edges));
@@ -150,12 +160,20 @@ pub async fn lookup(
         return Ok((SimilarStatus::Candidates, similar));
     }
 
-    // No candidates. If a job already finished, there are none to find.
-    let status = match jobs::latest_status(&state.pool, jobs::KIND_SIMILAR, mbid).await? {
-        Some(s) if s == "done" || s == "failed" => SimilarStatus::Candidates,
-        _ => SimilarStatus::Pending,
-    };
-    Ok((status, vec![]))
+    Ok((status_without_candidates(state, mbid).await?, vec![]))
+}
+
+/// `Candidates` if a job already finished, because then there are none to find. A job that
+/// asks a failed source again does not turn that back into `Pending`.
+pub async fn status_without_candidates(state: &AppState, mbid: Uuid) -> Result<SimilarStatus> {
+    let latest = jobs::latest(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
+    Ok(
+        if latest.is_some_and(|l| l.status == "failed" || l.done_age_secs.is_some()) {
+            SimilarStatus::Candidates
+        } else {
+            SimilarStatus::Pending
+        },
+    )
 }
 
 /// Queues a similar-artists job, at most once an hour per artist.
@@ -170,73 +188,90 @@ pub async fn request(state: &AppState, mbid: Uuid) {
     }
 }
 
-/// Collects candidates if ours are old, then has the LLM rank them.
-pub async fn run_job(state: &AppState, mbid: Uuid) -> Result<()> {
-    let fresh: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM similar_candidates WHERE from_mbid = $1 AND fetched_at > now() - make_interval(days => $2) LIMIT 1",
-    )
-    .bind(mbid)
-    .bind(CANDIDATES_MAX_AGE_DAYS)
-    .fetch_optional(&state.pool)
-    .await?;
-    if fresh.is_none() {
-        collect_candidates(state, mbid).await?;
-    }
+/// Collects candidates from the sources whose stored ones are old or missing, then has the LLM
+/// rank them.
+pub async fn run_job(state: &AppState, mbid: Uuid) -> Result<Option<MissingSources>> {
+    let collected = collect_candidates(state, mbid).await?;
 
-    let Some(llm) = &state.llm else { return Ok(()) };
+    let Some(llm) = &state.llm else {
+        return Ok(collected.missing);
+    };
     let candidates = load_candidates(state, mbid).await?;
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(collected.missing);
+    }
+    // Asking a failed source again must not pay for the same ranking twice.
+    let ranked = !load_edges(state, mbid, 1).await?.is_empty();
+    if ranked && !collected.gained_source {
+        return Ok(collected.missing);
     }
     if !llm.take_daily_slot(&state.cache).await {
         tracing::info!("llm daily cap reached, leaving {mbid} as candidates");
-        return Ok(());
+        return Ok(collected.missing);
     }
-    rerank::rerank(state, llm, mbid, candidates).await
+    rerank::rerank(state, llm, mbid, candidates).await?;
+    Ok(collected.missing)
 }
 
 /// A similar artist as one source reported it: MBID, name, raw score.
 type Found = (Uuid, String, f64);
 
-async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<()> {
-    let lastfm = async {
-        match &state.lastfm {
-            Some(l) => Some(l.similar(mbid, 50).await),
-            None => None,
-        }
-    };
-    let (lb, lf) = tokio::join!(state.listenbrainz.similar(mbid), lastfm);
+struct Collected {
+    missing: Option<MissingSources>,
+    /// A source that had no candidates stored for the artist now has some.
+    gained_source: bool,
+}
 
-    let mut sets: Vec<(&str, Vec<Found>)> = Vec::new();
-    let mut errors = Vec::new();
-    match lb {
-        Ok(found) => sets.push((
-            "listenbrainz",
-            found
+async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Collected> {
+    let stored: HashMap<String, bool> = sqlx::query_as::<_, (String, bool)>(
+        "SELECT source, bool_or(fetched_at > now() - make_interval(days => $2))
+         FROM similar_candidates WHERE from_mbid = $1 GROUP BY source",
+    )
+    .bind(mbid)
+    .bind(CANDIDATES_MAX_AGE_DAYS)
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .collect();
+    let is_fresh = |source: &str| stored.get(source).copied().unwrap_or(false);
+
+    let listenbrainz = async {
+        if is_fresh("listenbrainz") {
+            return None;
+        }
+        let found = state.listenbrainz.similar(mbid).await;
+        Some(found.map(|artists| {
+            artists
                 .into_iter()
                 .map(|a| (a.artist_mbid, a.name, a.score))
-                .collect(),
-        )),
-        Err(e) => errors.push(format!("listenbrainz: {e}")),
-    }
-    match lf {
-        Some(Ok(found)) => sets.push((
-            "lastfm",
-            found
+                .collect::<Vec<Found>>()
+        }))
+    };
+    let lastfm = async {
+        let lastfm = state.lastfm.as_ref().filter(|_| !is_fresh("lastfm"))?;
+        let found = lastfm.similar(mbid, 50).await;
+        Some(found.map(|artists| {
+            artists
                 .into_iter()
                 .map(|a| (a.mbid, a.name, a.score))
-                .collect(),
-        )),
-        Some(Err(e)) => errors.push(format!("lastfm: {e}")),
-        None => {}
+                .collect::<Vec<Found>>()
+        }))
+    };
+    let (listenbrainz, lastfm) = tokio::join!(listenbrainz, lastfm);
+
+    let mut sets: Vec<(&str, Vec<Found>)> = Vec::new();
+    let mut failures = Vec::new();
+    for (source, result) in [("listenbrainz", listenbrainz), ("lastfm", lastfm)] {
+        match result {
+            Some(Ok(found)) => sets.push((source, found)),
+            Some(Err(e)) => failures.push((source, e)),
+            None => {}
+        }
     }
-    // If every source failed, retry the job instead of recording "no candidates".
-    if sets.is_empty() {
-        anyhow::bail!("no similar-artist source answered: {}", errors.join("; "));
-    }
-    for e in &errors {
-        tracing::warn!("similar candidates for {mbid}: {e}");
-    }
+    let gained_source = sets
+        .iter()
+        .any(|(source, found)| !found.is_empty() && !stored.contains_key(*source));
+    let answered = !sets.is_empty() || stored.values().any(|fresh| *fresh);
 
     let mut tx = state.pool.begin().await?;
     for (source, found) in sets {
@@ -260,7 +295,10 @@ async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<()> {
         }
     }
     tx.commit().await?;
-    Ok(())
+    Ok(Collected {
+        missing: sources::settle(answered, failures)?,
+        gained_source,
+    })
 }
 
 #[cfg(test)]

@@ -10,7 +10,13 @@ use uuid::Uuid;
 use crate::{
     artist::model::get_artist,
     jobs,
-    sources::{lastfm, wikipedia::qid_from_url, RateLimited},
+    sources::{
+        self,
+        fanart::Fanart,
+        lastfm::{self, Lastfm},
+        wikipedia::qid_from_url,
+        MissingSources,
+    },
     AppState,
 };
 
@@ -46,7 +52,17 @@ pub struct Image {
 pub struct Enrichment {
     pub bio: Option<Bio>,
     pub images: Vec<Image>,
+    /// Only Last.fm supplies these.
     pub tags: Vec<String>,
+    /// The artist's Last.fm page, if a stored bio names it.
+    pub lastfm_url: Option<String>,
+}
+
+impl Enrichment {
+    /// True if an answer made from this shows Last.fm data.
+    pub fn uses_lastfm(&self) -> bool {
+        !self.tags.is_empty() || self.bio.as_ref().is_some_and(|b| b.source == "lastfm")
+    }
 }
 
 /// Whether the worker has finished fetching bios, tags, and images for an artist.
@@ -55,7 +71,8 @@ pub struct Enrichment {
 pub enum EnrichmentStatus {
     /// A job is queued or running. Ask again in a few seconds.
     Pending,
-    /// Everything liner can find is in the response.
+    /// Everything liner could find is in the response. If a source was down, a later request
+    /// may return more.
     Complete,
     /// The last job failed. Liner retries after an hour.
     Failed,
@@ -84,46 +101,74 @@ pub async fn lookup(state: &AppState, mbid: Uuid) -> (Enrichment, EnrichmentStat
 
 async fn status(state: &AppState, mbid: Uuid) -> anyhow::Result<EnrichmentStatus> {
     let max_age_secs = f64::from(MAX_AGE_DAYS) * 86_400.0;
-    let queue = match jobs::latest(&state.pool, jobs::KIND_ENRICH, mbid).await? {
-        Some((s, _)) if s == "pending" || s == "running" => false,
-        Some((s, age)) if s == "done" && age < max_age_secs => {
-            return Ok(EnrichmentStatus::Complete)
-        }
-        Some((s, age)) if s == "failed" && age < FAILED_RETRY_SECS => {
-            return Ok(EnrichmentStatus::Failed)
-        }
-        Some(_) | None => true,
-    };
+    let latest = jobs::latest(&state.pool, jobs::KIND_ENRICH, mbid).await?;
+    let failed = latest
+        .as_ref()
+        .is_some_and(|l| l.status == "failed" && l.age_secs < FAILED_RETRY_SECS);
+    let queue = latest.as_ref().is_none_or(|l| match l.status.as_str() {
+        "pending" | "running" => false,
+        "done" => l.retry_due || l.age_secs >= max_age_secs,
+        _ => !failed,
+    });
     if queue {
         jobs::enqueue(&state.pool, jobs::KIND_ENRICH, mbid).await?;
     }
-    Ok(EnrichmentStatus::Pending)
+    // An artist that was complete stays complete while another job looks for what was missing.
+    let done_age = latest.and_then(|l| l.done_age_secs);
+    Ok(if done_age.is_some_and(|age| age < max_age_secs) {
+        EnrichmentStatus::Complete
+    } else if failed {
+        EnrichmentStatus::Failed
+    } else {
+        EnrichmentStatus::Pending
+    })
 }
 
-/// The worker's side: fetches from every source and stores what it finds. Fails if any source
-/// failed, so the job is retried; sources that already succeeded are skipped on the retry.
-pub async fn run_job(state: &AppState, mbid: Uuid) -> anyhow::Result<()> {
+/// The worker's side: fetches from every source and stores what it finds. A source that fails
+/// does not hold up the others; see [`sources::settle`]. Sources that already succeeded are
+/// skipped when the job runs again.
+pub async fn run_job(state: &AppState, mbid: Uuid) -> anyhow::Result<Option<MissingSources>> {
     let artist = get_artist(&state.mb_api_url, mbid, &state.cache).await?;
     let qid = artist
         .links
         .iter()
         .filter(|l| l.link_type == "wikidata")
         .find_map(|l| qid_from_url(&l.url));
-    let (wikipedia, lastfm, fanart) = tokio::join!(
-        ensure_wikipedia(state, mbid, qid),
-        ensure_lastfm(state, mbid),
-        ensure_fanart(state, mbid)
-    );
-    let mut errors: Vec<anyhow::Error> = [wikipedia, lastfm, fanart]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
-    // A rate limit decides how the worker reacts, so report it ahead of other errors.
-    errors.sort_by_key(|e| e.downcast_ref::<RateLimited>().is_none());
-    match errors.into_iter().next() {
-        Some(e) => Err(e),
-        None => Ok(()),
+    // `None` means there is nothing to ask: the source is off, or the artist has no link to it.
+    let wikipedia = async {
+        match qid {
+            Some(qid) => Some(ensure_wikipedia(state, mbid, qid).await),
+            None => None,
+        }
+    };
+    let lastfm = async {
+        match &state.lastfm {
+            Some(l) => Some(ensure_lastfm(state, l, mbid).await),
+            None => None,
+        }
+    };
+    let fanart = async {
+        match &state.fanart {
+            Some(f) => Some(ensure_fanart(state, f, mbid).await),
+            None => None,
+        }
+    };
+    let (wikipedia, lastfm, fanart) = tokio::join!(wikipedia, lastfm, fanart);
+
+    let mut answered = false;
+    let mut failures = Vec::new();
+    for (source, result) in [
+        ("wikipedia", wikipedia),
+        ("lastfm", lastfm),
+        ("fanart", fanart),
+    ] {
+        match result {
+            Some(Ok(())) => answered = true,
+            Some(Err(e)) => failures.push((source, e)),
+            None => {}
+        }
     }
+    sources::settle(answered, failures)
 }
 
 async fn bio_is_fresh(state: &AppState, mbid: Uuid, source: &str) -> bool {
@@ -139,8 +184,7 @@ async fn bio_is_fresh(state: &AppState, mbid: Uuid, source: &str) -> bool {
     .is_some()
 }
 
-async fn ensure_wikipedia(state: &AppState, mbid: Uuid, qid: Option<&str>) -> anyhow::Result<()> {
-    let Some(qid) = qid else { return Ok(()) };
+async fn ensure_wikipedia(state: &AppState, mbid: Uuid, qid: &str) -> anyhow::Result<()> {
     let miss_key = format!("liner:enrich:miss:wikipedia:{mbid}");
     if bio_is_fresh(state, mbid, "wikipedia").await || state.cache.is_marked(&miss_key).await {
         return Ok(());
@@ -175,10 +219,7 @@ async fn ensure_wikipedia(state: &AppState, mbid: Uuid, qid: Option<&str>) -> an
     }
 }
 
-async fn ensure_lastfm(state: &AppState, mbid: Uuid) -> anyhow::Result<()> {
-    let Some(lastfm) = &state.lastfm else {
-        return Ok(());
-    };
+async fn ensure_lastfm(state: &AppState, lastfm: &Lastfm, mbid: Uuid) -> anyhow::Result<()> {
     let miss_key = format!("liner:enrich:miss:lastfm:{mbid}");
     if bio_is_fresh(state, mbid, "lastfm").await || state.cache.is_marked(&miss_key).await {
         return Ok(());
@@ -206,10 +247,7 @@ async fn ensure_lastfm(state: &AppState, mbid: Uuid) -> anyhow::Result<()> {
     }
 }
 
-async fn ensure_fanart(state: &AppState, mbid: Uuid) -> anyhow::Result<()> {
-    let Some(fanart) = &state.fanart else {
-        return Ok(());
-    };
+async fn ensure_fanart(state: &AppState, fanart: &Fanart, mbid: Uuid) -> anyhow::Result<()> {
     let done_key = format!("liner:enrich:done:fanart:{mbid}");
     if state.cache.is_marked(&done_key).await {
         return Ok(());
@@ -256,7 +294,16 @@ async fn load(state: &AppState, mbid: Uuid) -> anyhow::Result<Enrichment> {
         .find(|b| b.source == "wikipedia")
         .or_else(|| bios.first())
         .cloned();
-    Ok(Enrichment { bio, images, tags })
+    let lastfm_url = bios
+        .into_iter()
+        .find(|b| b.source == "lastfm")
+        .and_then(|b| b.url);
+    Ok(Enrichment {
+        bio,
+        images,
+        tags,
+        lastfm_url,
+    })
 }
 
 /// Replaces what `source` previously stored for the artist.

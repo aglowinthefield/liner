@@ -7,7 +7,7 @@ use axum::{
 use uuid::Uuid;
 
 use super::model::{self, ArtistResponse};
-use crate::{enrich, musicbrainz, AppState};
+use crate::{enrich, musicbrainz, sources::lastfm, AppState};
 
 #[utoipa::path(
     get, path = "/v1/artist/{mbid}",
@@ -26,12 +26,18 @@ pub async fn get_artist(
     match model::get_artist(&state.mb_api_url, mbid, &state.cache).await {
         Ok(artist) => {
             let (enrichment, status) = enrich::lookup(&state, mbid).await;
+            let attribution = enrichment
+                .uses_lastfm()
+                .then(|| lastfm::attribution(&artist.name, enrichment.lastfm_url))
+                .into_iter()
+                .collect();
             let body = ArtistResponse {
                 artist,
                 bio: enrichment.bio,
                 images: enrichment.images,
                 tags: enrichment.tags,
                 enrichment: status,
+                attribution,
             };
             (StatusCode::OK, Json(body)).into_response()
         }

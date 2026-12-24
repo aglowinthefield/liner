@@ -1,6 +1,11 @@
 //! The job queue's handling of rate limits, retries, and scrape metrics.
-//! One test, because it clears the shared queue and the cooldown flag in Redis.
+//! One test, because it clears the shared queue.
 //! Needs Postgres and Redis (`docker compose up -d`).
+
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use axum::{
     extract::Path,
@@ -11,7 +16,6 @@ use axum::{
 use liner::{
     cache::Cache, jobs, ratelimit::RateLimitConfig, sources::wikipedia::Wikipedia, worker, AppState,
 };
-use redis::AsyncCommands;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -33,11 +37,14 @@ async fn fake_mb() -> String {
     .await
 }
 
-/// Wikidata answers 429 with `Retry-After: 120`.
-async fn fake_limited_wikidata() -> String {
-    serve(Router::new().route(
+/// Wikidata answers 429 with `Retry-After: 120`. Also returns a request counter.
+async fn fake_limited_wikidata() -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let url = serve(Router::new().route(
         "/w/api.php",
-        get(|| async {
+        get(move || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "120")],
@@ -45,11 +52,12 @@ async fn fake_limited_wikidata() -> String {
             )
         }),
     ))
-    .await
+    .await;
+    (url, hits)
 }
 
 #[tokio::test]
-async fn rate_limit_pauses_enrich_jobs_without_using_attempts() {
+async fn rate_limit_pauses_the_source_without_using_attempts() {
     let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
     let db_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
@@ -59,14 +67,8 @@ async fn rate_limit_pauses_enrich_jobs_without_using_attempts() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut redis = redis::Client::open(redis_url.as_str())
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
-    let _: () = redis.del("liner:cooldown:enrich").await.unwrap();
 
-    let wikidata = fake_limited_wikidata().await;
+    let (wikidata, hits) = fake_limited_wikidata().await;
     let state = AppState {
         pool: pool.clone(),
         cache: Cache::connect(&redis_url).await.unwrap(),
@@ -106,14 +108,18 @@ async fn rate_limit_pauses_enrich_jobs_without_using_attempts() {
     assert!((100.0..=121.0).contains(&wait), "waits {wait}s");
     assert!(error.unwrap().contains("rate limited"));
 
-    // Every enrich job is now left alone, so the other one is untouched.
-    assert!(!worker::run_one(&state).await.unwrap());
-    let untouched: i32 = sqlx::query_scalar("SELECT attempts FROM jobs WHERE mbid = $1")
-        .bind(other)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(untouched, 0);
+    // The other job waits for the same source without asking it, and keeps its attempt too.
+    assert!(worker::run_one(&state).await.unwrap());
+    let (attempts, wait): (i32, f64) = sqlx::query_as(
+        "SELECT attempts, EXTRACT(EPOCH FROM run_after - now())::float8 FROM jobs WHERE mbid = $1",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, 0);
+    assert!((100.0..=121.0).contains(&wait), "waits {wait}s");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // The queue gauges read from the table.
     let stats = jobs::stats(&pool).await.unwrap();
@@ -123,7 +129,6 @@ async fn rate_limit_pauses_enrich_jobs_without_using_attempts() {
         .unwrap();
     assert_eq!(pending.count, 2);
 
-    let _: () = redis.del("liner:cooldown:enrich").await.unwrap();
     sqlx::query("DELETE FROM jobs")
         .execute(&pool)
         .await

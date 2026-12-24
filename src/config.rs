@@ -4,6 +4,16 @@ fn var(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// A variable that turns something on. Blank counts as unset, because Compose passes an unset
+/// variable on as an empty string.
+fn optional(name: &str) -> Option<String> {
+    not_blank(env::var(name).ok())
+}
+
+fn not_blank(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 fn parse<T: std::str::FromStr>(name: &str, default: T) -> T {
     env::var(name)
         .ok()
@@ -45,15 +55,27 @@ impl Config {
             trust_proxy: parse("TRUST_PROXY", true),
             rate_limit_anon_per_min: parse("RATE_LIMIT_ANON_PER_MIN", 60),
             rate_limit_key_per_min: parse("RATE_LIMIT_KEY_PER_MIN", 1200),
-            lastfm_api_key: env::var("LASTFM_API_KEY").ok(),
-            fanart_api_key: env::var("FANART_API_KEY").ok(),
+            lastfm_api_key: optional("LASTFM_API_KEY"),
+            fanart_api_key: optional("FANART_API_KEY"),
             llm_base_url: var("LLM_BASE_URL", "https://api.openai.com/v1"),
-            llm_api_key: env::var("LLM_API_KEY").ok(),
+            llm_api_key: optional("LLM_API_KEY"),
             llm_model: var("LLM_MODEL", "gpt-6.1-sol"),
             llm_daily_artist_cap: parse("LLM_DAILY_ARTIST_CAP", 200),
             enrich_interval_ms: parse("ENRICH_JOB_INTERVAL_MS", 1000),
             api_metrics_port: parse("API_METRICS_PORT", 9091),
             worker_metrics_port: parse("WORKER_METRICS_PORT", 9090),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_blank;
+
+    #[test]
+    fn a_blank_key_counts_as_unset() {
+        assert_eq!(not_blank(None), None);
+        assert_eq!(not_blank(Some(" ".into())), None);
+        assert_eq!(not_blank(Some("key".into())), Some("key".into()));
     }
 }

@@ -190,6 +190,10 @@ async fn artist_gets_lastfm_bio_tags_and_fanart_images() {
     assert_eq!(body["bio"]["summary"], "Root Band is a band.");
     assert_eq!(body["bio"]["license"], "CC BY-SA 3.0");
     assert_eq!(body["tags"], json!(["grunge", "rock"]));
+    assert_eq!(
+        body["attribution"],
+        json!([{"source": "lastfm", "name": "Last.fm", "url": "https://www.last.fm/music/Root+Band"}])
+    );
     let images: Vec<(&str, &str)> = body["images"]
         .as_array()
         .unwrap()
@@ -252,6 +256,8 @@ async fn similar_artists_pipeline() {
         json!(["lastfm", "listenbrainz"])
     );
     assert!(body["similar"][0]["reason"].is_null());
+    let credit = json!([{"source": "lastfm", "name": "Last.fm", "url": "https://www.last.fm/music/Root%20Band"}]);
+    assert_eq!(body["attribution"], credit);
 
     // With an LLM the same artist gets ranked edges.
     let ranked = state(Some(&fake_llm().await)).await;
@@ -275,6 +281,7 @@ async fn similar_artists_pipeline() {
     assert_eq!(similar[0]["kind"], "members");
     assert_eq!(similar[0]["reason"], "Share a drummer.");
     assert_eq!(similar[1]["mbid"], B);
+    assert_eq!(body["attribution"], credit);
 
     let (status, graph) = get_json(&app, &format!("/v1/graph/{root}?depth=2")).await;
     assert_eq!(status, 200);
@@ -282,4 +289,5 @@ async fn similar_artists_pipeline() {
     assert_eq!(graph["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(graph["edges"].as_array().unwrap().len(), 2);
     assert_eq!(graph["edges"][0]["from"], root.to_string());
+    assert_eq!(graph["attribution"], credit);
 }

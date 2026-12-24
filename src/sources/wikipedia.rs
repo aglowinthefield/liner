@@ -9,6 +9,7 @@ pub struct Wikipedia {
     client: reqwest::Client,
     wikidata_url: String,
     wikipedia_url: String,
+    gate: super::Gate,
 }
 
 impl Default for Wikipedia {
@@ -85,12 +86,17 @@ impl Wikipedia {
             client: super::http_client(3),
             wikidata_url: wikidata_url.trim_end_matches('/').to_string(),
             wikipedia_url: wikipedia_url.trim_end_matches('/').to_string(),
+            gate: Default::default(),
         }
     }
 
     /// Returns the English Wikipedia summary for a Wikidata item, or `None` if the item has
     /// no English article or the article is a disambiguation page.
     pub async fn summary_for_qid(&self, qid: &str) -> Result<Option<Summary>> {
+        self.gate.run(self.fetch_summary(qid)).await
+    }
+
+    async fn fetch_summary(&self, qid: &str) -> Result<Option<Summary>> {
         let request = self
             .client
             .get(format!("{}/w/api.php", self.wikidata_url))
@@ -101,11 +107,9 @@ impl Wikipedia {
                 ("sitefilter", "enwiki"),
                 ("format", "json"),
             ]);
-        let entities: WbEntities = super::send("wikidata", request)
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let resp = super::send("wikidata", request).await?;
+        super::check_status("wikidata", resp.status())?;
+        let entities: WbEntities = super::read_json(resp).await?;
 
         let Some(title) = entities
             .entities
@@ -126,7 +130,8 @@ impl Wikipedia {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let page: RestSummary = resp.error_for_status()?.json().await?;
+        super::check_status("wikipedia", resp.status())?;
+        let page: RestSummary = super::read_json(resp).await?;
 
         if page.kind.as_deref() == Some("disambiguation") || page.extract.trim().is_empty() {
             return Ok(None);

@@ -32,6 +32,8 @@ pub struct ArtistResponse {
     /// `pending` while liner is still fetching bios and images in the background. Ask again
     /// in a few seconds; what is already here stays valid.
     pub enrichment: crate::enrich::EnrichmentStatus,
+    /// Sources to credit, with a link, wherever you show this answer.
+    pub attribution: Vec<crate::sources::Attribution>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

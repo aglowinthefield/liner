@@ -25,7 +25,7 @@ cargo test
 | `TRUST_PROXY` | `true` |
 | `RATE_LIMIT_ANON_PER_MIN` | `60` |
 | `RATE_LIMIT_KEY_PER_MIN` | `1200` |
-| `LASTFM_API_KEY`, `FANART_API_KEY` | unset. Last.fm adds bios, tags and similar artists; fanart.tv adds artist images |
+| `LASTFM_API_KEY`, `FANART_API_KEY` | unset. Last.fm adds bios, tags and similar artists; fanart.tv adds artist images. Leave a key unset or blank to turn its source off. Data already stored is still served |
 | `LLM_API_KEY` | unset. Without a key, `/v1/artist/{mbid}/similar` returns unranked candidates |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_DAILY_ARTIST_CAP` | `https://api.openai.com/v1`, `gpt-6.1-sol`, `200` |
 | `ENRICH_JOB_INTERVAL_MS` | `1000`. Least time between two bio and image jobs, to go easy on Wikidata and Wikipedia |
@@ -41,15 +41,30 @@ cargo test
 
 `GET /v1/artist/{mbid}` answers from what is stored and never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv. If nothing recent is stored it queues an `enrich` job and sets `enrichment: "pending"`; the worker fetches the sources and stores bios, tags, and images, and the next request returns them with `enrichment: "complete"`. Similar-artist ranking runs through the same queue.
 
-A source that answers `429` pauses that kind of job for its `Retry-After` (30 seconds to 15 minutes, 60 by default). The paused job keeps its attempts; other failures retry twice more with a growing delay, then stay as `failed`. Finished jobs are pruned after a week.
+A source that fails does not hold up the others. The job stores what the other sources returned and counts as done, and the artist is `complete`. `jobs.last_error` says what is missing. The first request after a wait queues another job for the missing source, and the artist stays `complete` meanwhile.
+
+| The source | Worker stops calling it for | Artist asks it again after |
+| --- | --- | --- |
+| answers `429` | its `Retry-After`: 30 seconds to 15 minutes, 60 seconds by default | 15 minutes |
+| refuses the key (`401`, `403`, or a Last.fm key error) | 1 hour, or until the worker restarts | 6 hours |
+| fails in another way | no pause | 15 minutes |
+
+If no source answers, the job runs again. After a `429` it waits without using an attempt. After other failures it retries twice more with a growing delay, then stays `failed` for an hour. If every source refuses, the job is done. Finished jobs are pruned after a week.
 
 Metrics, on the API's `/metrics` (queue gauges) and the worker's (counters):
 
 - `liner_queue_jobs{kind,status}` and `liner_queue_oldest_due_seconds{kind}`
-- `liner_jobs_total{kind,outcome}` with outcome `done`, `retry`, `failed`, or `deferred`, and `liner_job_duration_seconds{kind}`
+- `liner_jobs_total{kind,outcome}` with outcome `done`, `partial` (done, but a source failed), `retry`, `failed`, or `deferred`, and `liner_job_duration_seconds{kind}`
 - `liner_source_requests_total{source,outcome}` and `liner_llm_requests_total{outcome}`
 
 On the Droplet, Grafana Alloy sends these to Grafana Cloud, and `deploy/alerts.yml` holds the alert rules.
+
+## Last.fm's terms
+
+[Last.fm's API terms](https://www.last.fm/api/tos) ask for credit and cap stored data at 50 MB.
+
+- Artist, similar-artist, and graph answers have an `attribution` list. When it names Last.fm, show the name and link it to `url`.
+- Once a minute, the worker drops the oldest Last.fm data if there is more than 25 MB of it. Indexes can double that on disk. Rankings that Last.fm fed count too, so the LLM ranks those artists again on their next request.
 
 ## Rate limits and API keys
 

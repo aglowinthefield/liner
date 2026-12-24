@@ -9,7 +9,7 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use super::model::{self, SimilarResponse, SimilarStatus};
-use crate::{artist::model::get_artist, musicbrainz, AppState};
+use crate::{artist::model::get_artist, musicbrainz, sources::lastfm, AppState};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct SimilarParams {
@@ -46,6 +46,12 @@ pub async fn get_similar(
             } else {
                 StatusCode::OK
             };
+            let attribution = similar
+                .iter()
+                .any(|s| s.sources.iter().any(|source| source == "lastfm"))
+                .then(|| lastfm::attribution(&artist.name, None))
+                .into_iter()
+                .collect();
             (
                 code,
                 Json(SimilarResponse {
@@ -53,6 +59,7 @@ pub async fn get_similar(
                     name: artist.name,
                     status,
                     similar,
+                    attribution,
                 }),
             )
                 .into_response()

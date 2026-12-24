@@ -11,6 +11,7 @@ const ALGORITHM: &str =
 pub struct ListenBrainz {
     client: reqwest::Client,
     base_url: String,
+    gate: super::Gate,
 }
 
 impl Default for ListenBrainz {
@@ -31,11 +32,16 @@ impl ListenBrainz {
         Self {
             client: super::http_client(8),
             base_url: base_url.trim_end_matches('/').to_string(),
+            gate: Default::default(),
         }
     }
 
     /// Returns similar artists, most similar first. Scores are raw session counts.
     pub async fn similar(&self, mbid: Uuid) -> Result<Vec<SimilarArtist>> {
+        self.gate.run(self.fetch_similar(mbid)).await
+    }
+
+    async fn fetch_similar(&self, mbid: Uuid) -> Result<Vec<SimilarArtist>> {
         let request = self
             .client
             .get(format!("{}/similar-artists/json", self.base_url))
@@ -43,11 +49,9 @@ impl ListenBrainz {
                 ("artist_mbids", mbid.to_string().as_str()),
                 ("algorithm", ALGORITHM),
             ]);
-        let mut found: Vec<SimilarArtist> = super::send("listenbrainz", request)
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let resp = super::send("listenbrainz", request).await?;
+        super::check_status("listenbrainz", resp.status())?;
+        let mut found: Vec<SimilarArtist> = super::read_json(resp).await?;
         found.retain(|a| a.artist_mbid != mbid);
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
         Ok(found)

@@ -1,16 +1,27 @@
 //! Last.fm artist bios, tags, and similar artists, looked up by MusicBrainz ID.
 
 use anyhow::Result;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::{Attribution, Gate, RateLimited, Refused};
+
 pub const LICENSE: &str = "CC BY-SA 3.0";
+
+const ARTIST_NOT_FOUND: i64 = 6;
+const RATE_LIMIT_EXCEEDED: i64 = 29;
+/// Authentication failed, invalid key, suspended key, and Pro subscription required.
+const REFUSALS: [i64; 4] = [4, 10, 26, 33];
 
 #[derive(Clone)]
 pub struct Lastfm {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    // Last.fm can refuse a key for one method and accept it for another.
+    info_gate: Gate,
+    similar_gate: Gate,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,12 +113,32 @@ pub fn clean_summary(html: &str) -> String {
         .to_string()
 }
 
+/// The credit Last.fm's terms ask for wherever its data appears. Links to `url`, or to the
+/// page for the artist's name when liner has not stored one.
+pub fn attribution(artist_name: &str, url: Option<String>) -> Attribution {
+    let url = url.unwrap_or_else(|| {
+        let mut page = Url::parse("https://www.last.fm/music").expect("a valid URL");
+        if let Ok(mut path) = page.path_segments_mut() {
+            path.push(artist_name);
+        }
+        // Last.fm reads a bare `+` as a space.
+        page.as_str().replace('+', "%2B")
+    });
+    Attribution {
+        source: "lastfm".into(),
+        name: "Last.fm".into(),
+        url,
+    }
+}
+
 impl Lastfm {
     pub fn new(base_url: &str, api_key: &str) -> Self {
         Self {
             client: super::http_client(4),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            info_gate: Default::default(),
+            similar_gate: Default::default(),
         }
     }
 
@@ -133,23 +164,39 @@ impl Lastfm {
             .query(extra);
         let resp = super::send("lastfm", request).await?;
         let status = resp.status();
-        // Last.fm reports "artist not found" (error 6) as HTTP 404 or as a 200 with an error body.
-        if status == reqwest::StatusCode::NOT_FOUND {
+        // Last.fm reports "artist not found" as HTTP 404 or as a 200 with an error body.
+        if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let body: serde_json::Value = resp.error_for_status()?.json().await?;
-        match body.get("error").and_then(|e| e.as_i64()) {
-            Some(6) => Ok(None),
-            Some(code) => anyhow::bail!(
-                "last.fm error {code}: {}",
-                body["message"].as_str().unwrap_or("")
-            ),
-            None => Ok(Some(body)),
+        let body = super::read_json::<serde_json::Value>(resp).await;
+        if let Some((code, message)) = body.as_ref().ok().and_then(error_in) {
+            let message = message.replace(&self.api_key, "[key]");
+            return match code {
+                ARTIST_NOT_FOUND => Ok(None),
+                RATE_LIMIT_EXCEEDED => Err(RateLimited {
+                    source: "lastfm",
+                    retry_after: None,
+                }
+                .into()),
+                _ if REFUSALS.contains(&code)
+                    || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
+                {
+                    Err(Refused {
+                        source: "lastfm",
+                        reason: format!("error {code}: {message}"),
+                    }
+                    .into())
+                }
+                _ => Err(anyhow::anyhow!("last.fm error {code}: {message}")),
+            };
         }
+        super::check_status("lastfm", status)?;
+        body.map(Some)
     }
 
     pub async fn artist_info(&self, mbid: Uuid) -> Result<Option<ArtistInfo>> {
-        let Some(body) = self.call("artist.getinfo", mbid, &[]).await? else {
+        let call = self.call("artist.getinfo", mbid, &[]);
+        let Some(body) = self.info_gate.run(call).await? else {
             return Ok(None);
         };
         let Some(artist) = serde_json::from_value::<InfoResponse>(body)?.artist else {
@@ -166,10 +213,10 @@ impl Lastfm {
     }
 
     pub async fn similar(&self, mbid: Uuid, limit: u32) -> Result<Vec<SimilarArtist>> {
-        let Some(body) = self
-            .call("artist.getsimilar", mbid, &[("limit", &limit.to_string())])
-            .await?
-        else {
+        let limit = limit.to_string();
+        let extra = [("limit", limit.as_str())];
+        let call = self.call("artist.getsimilar", mbid, &extra);
+        let Some(body) = self.similar_gate.run(call).await? else {
             return Ok(vec![]);
         };
         let entries = serde_json::from_value::<SimilarResponse>(body)?
@@ -195,9 +242,25 @@ impl Lastfm {
     }
 }
 
+/// The code and message of an error body.
+fn error_in(body: &serde_json::Value) -> Option<(i64, &str)> {
+    let code = body.get("error")?.as_i64()?;
+    Some((code, body["message"].as_str().unwrap_or("")))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clean_summary;
+    use super::{attribution, clean_summary};
+
+    #[test]
+    fn attribution_links_the_stored_page_or_the_artist_name() {
+        let stored = "https://www.last.fm/music/Root+Band".to_string();
+        assert_eq!(attribution("Other", Some(stored.clone())).url, stored);
+        assert_eq!(
+            attribution("AC/DC + Friends", None).url,
+            "https://www.last.fm/music/AC%2FDC%20%2B%20Friends"
+        );
+    }
 
     #[test]
     fn strips_read_more_link_and_tags() {
