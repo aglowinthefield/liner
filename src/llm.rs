@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-
-use crate::cache::Cache;
+use sqlx::PgPool;
 
 #[derive(Clone)]
 pub struct Llm {
@@ -32,14 +31,18 @@ impl Llm {
     }
 
     /// Counts one artist against today's cap. Returns false once the cap is used up.
-    pub async fn take_daily_slot(&self, cache: &Cache) -> bool {
-        let key = format!("liner:llm:day:{}", chrono::Utc::now().format("%Y-%m-%d"));
-        match cache
-            .incr_window(&key, 1, Duration::from_secs(26 * 60 * 60))
-            .await
-        {
-            Ok(n) => n <= u64::from(self.daily_cap),
-            // Without Redis we can't count, so refuse rather than risk unbounded spend.
+    pub async fn take_daily_slot(&self, pool: &PgPool) -> bool {
+        let taken = sqlx::query(
+            "INSERT INTO llm_daily_usage AS used (day, artists)
+             SELECT (now() AT TIME ZONE 'utc')::date, 1 WHERE $1 > 0
+             ON CONFLICT (day) DO UPDATE SET artists = used.artists + 1 WHERE used.artists < $1",
+        )
+        .bind(i64::from(self.daily_cap))
+        .execute(pool)
+        .await;
+        match taken {
+            Ok(done) => done.rows_affected() == 1,
+            // If we can't count, refuse rather than risk unbounded spend.
             Err(e) => {
                 tracing::warn!("llm daily cap counter failed: {e}");
                 false

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use serde::Serialize;
+use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -20,7 +21,8 @@ const REQUEST_RETRY: std::time::Duration = std::time::Duration::from_secs(60 * 6
 pub enum SimilarStatus {
     /// Ranked by the LLM, with a `kind` and `reason` for each artist.
     Ready,
-    /// Merged from ListenBrainz and Last.fm, not ranked by the LLM.
+    /// Merged from ListenBrainz and Last.fm, not ranked by the LLM. Only requests with an API
+    /// key start a ranking.
     Candidates,
     /// Nothing yet. A job is running, so ask again in a few seconds.
     Pending,
@@ -124,15 +126,17 @@ pub async fn load_edges(state: &AppState, mbid: Uuid, limit: i64) -> Result<Vec<
     .await?)
 }
 
-/// Returns the best data stored for the artist and queues a job if something better could be made.
+/// Returns the best data stored for the artist and queues a job if something better could be made
+/// for this caller. `may_rank` is whether the caller may trigger LLM ranking.
 pub async fn lookup(
     state: &AppState,
     mbid: Uuid,
     limit: usize,
+    may_rank: bool,
 ) -> Result<(SimilarStatus, Vec<SimilarArtist>)> {
     let latest = jobs::latest(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
     if latest.as_ref().is_some_and(|l| l.retry_due) {
-        jobs::enqueue(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
+        enqueue(&state.pool, mbid, may_rank && state.llm.is_some()).await?;
     }
     let edges = load_edges(state, mbid, limit as i64).await?;
     if !edges.is_empty() {
@@ -140,10 +144,7 @@ pub async fn lookup(
     }
 
     let candidates = load_candidates(state, mbid).await?;
-    // Ask for a job when there is nothing yet, or when the LLM could still rank what we have.
-    if candidates.is_empty() || state.llm.is_some() {
-        request(state, mbid).await;
-    }
+    request(state, mbid, candidates.is_empty(), may_rank).await;
     if !candidates.is_empty() {
         let similar = candidates
             .into_iter()
@@ -176,26 +177,66 @@ pub async fn status_without_candidates(state: &AppState, mbid: Uuid) -> Result<S
     )
 }
 
-/// Queues a similar-artists job, at most once an hour per artist.
-pub async fn request(state: &AppState, mbid: Uuid) {
-    let key = format!("liner:similar:requested:{mbid}");
+/// Queues a similar-artists job for an artist without ranked edges, at most once an hour, if it
+/// has no candidates yet or if the LLM may rank them.
+pub async fn request(state: &AppState, mbid: Uuid, no_candidates: bool, may_rank: bool) {
+    let rank = may_rank && state.llm.is_some();
+    if !no_candidates && !rank {
+        return;
+    }
+    let wants = if rank { "ranked" } else { "requested" };
+    let key = format!("liner:similar:{wants}:{mbid}");
     if state.cache.is_marked(&key).await {
         return;
     }
-    match jobs::enqueue(&state.pool, jobs::KIND_SIMILAR, mbid).await {
+    match enqueue(&state.pool, mbid, rank).await {
+        // A running job may already have checked for a rank request, so let the next caller ask
+        // again.
+        Ok(started) if rank && started => {}
         Ok(_) => state.cache.mark(&key, REQUEST_RETRY).await,
         Err(e) => tracing::warn!("queueing similar job for {mbid} failed: {e}"),
     }
 }
 
+/// Queues a job, or adds the rank request to the one already queued. Returns true if that job
+/// has already started.
+async fn enqueue(pool: &PgPool, mbid: Uuid, rank: bool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO jobs (kind, mbid, rank_requested) VALUES ($1, $2, $3)
+         ON CONFLICT (kind, mbid) WHERE status IN ('pending', 'running')
+         DO UPDATE SET rank_requested = jobs.rank_requested OR EXCLUDED.rank_requested
+         RETURNING status = 'running'",
+    )
+    .bind(jobs::KIND_SIMILAR)
+    .bind(mbid)
+    .bind(rank)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether a caller with an API key asked for the job that is running now.
+async fn rank_requested(pool: &PgPool, mbid: Uuid) -> Result<bool> {
+    let found: Option<bool> = sqlx::query_scalar(
+        "SELECT rank_requested FROM jobs WHERE kind = $1 AND mbid = $2 AND status = 'running'",
+    )
+    .bind(jobs::KIND_SIMILAR)
+    .bind(mbid)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.unwrap_or(false))
+}
+
 /// Collects candidates from the sources whose stored ones are old or missing, then has the LLM
-/// rank them.
+/// rank them if a caller with an API key asked for this job.
 pub async fn run_job(state: &AppState, mbid: Uuid) -> Result<Option<MissingSources>> {
     let collected = collect_candidates(state, mbid).await?;
 
     let Some(llm) = &state.llm else {
         return Ok(collected.missing);
     };
+    if !rank_requested(&state.pool, mbid).await? {
+        return Ok(collected.missing);
+    }
     let candidates = load_candidates(state, mbid).await?;
     if candidates.is_empty() {
         return Ok(collected.missing);
@@ -205,7 +246,7 @@ pub async fn run_job(state: &AppState, mbid: Uuid) -> Result<Option<MissingSourc
     if ranked && !collected.gained_source {
         return Ok(collected.missing);
     }
-    if !llm.take_daily_slot(&state.cache).await {
+    if !llm.take_daily_slot(&state.pool).await {
         tracing::info!("llm daily cap reached, leaving {mbid} as candidates");
         return Ok(collected.missing);
     }

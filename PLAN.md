@@ -83,7 +83,7 @@ Redis caches MusicBrainz and hot API responses. Postgres holds the enrichment da
 2. The rerank job sends OpenAI the artist's bio and tags, plus each candidate's name, tags, and the source that suggested it. It uses structured outputs with a JSON schema. The model returns a subset of candidates, each with a `score`, a `kind` (`members`, `collaborators`, `scene`, `sound`, `influence`, `label`), and a `reason` of 140 characters or less.
 3. liner checks every returned MBID against the candidate set and drops the rest. The LLM can't add artists.
 4. Configuration: `LLM_BASE_URL` (default `https://api.openai.com/v1`), `LLM_API_KEY`, and `LLM_MODEL` (`gpt-6.1-sol`; the model must support structured outputs).
-5. Cost control: liner only reranks artists that a client requested, and `LLM_DAILY_ARTIST_CAP` limits how many per day (200 to start). When `prompt_version` changes, liner regenerates edges the next time someone requests them.
+5. Cost control: liner only reranks artists that a client with an API key requested, and `LLM_DAILY_ARTIST_CAP` limits how many per day (20 to start). When `prompt_version` changes, liner regenerates edges the next time someone requests them.
 6. Without an LLM key, liner serves the merged candidate scores with no `reason`.
 
 ## Sources and licensing

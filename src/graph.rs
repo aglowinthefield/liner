@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     artist::model::get_artist,
-    musicbrainz,
+    musicbrainz, ratelimit,
     similar::model as similar,
     sources::{lastfm, Attribution},
     AppState,
@@ -48,7 +48,8 @@ pub struct GraphEdge {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Graph {
     pub root: Uuid,
-    /// `pending` while the root artist has no ranked edges yet; ask again in a few seconds.
+    /// `ready` when the root artist has ranked edges, `candidates` when it has none, and `pending`
+    /// while the first job for it runs; ask again in a few seconds.
     pub status: similar::SimilarStatus,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
@@ -79,6 +80,7 @@ struct EdgeRow {
 )]
 pub async fn get_graph(
     State(state): State<AppState>,
+    Extension(caller): Extension<ratelimit::Caller>,
     Path(mbid): Path<Uuid>,
     Query(params): Query<GraphParams>,
 ) -> impl IntoResponse {
@@ -88,7 +90,7 @@ pub async fn get_graph(
     };
     let depth = params.depth.unwrap_or(1).clamp(1, MAX_DEPTH);
     let limit = params.limit.unwrap_or(8).clamp(1, 20);
-    match build(&state, mbid, artist.name, depth, limit).await {
+    match build(&state, mbid, artist.name, depth, limit, caller.has_key).await {
         Ok(graph) => (StatusCode::OK, Json(graph)).into_response(),
         Err(e) => {
             tracing::error!("graph for {mbid} failed: {e:#}");
@@ -107,6 +109,7 @@ async fn build(
     root_name: String,
     depth: u32,
     limit: i64,
+    may_rank: bool,
 ) -> anyhow::Result<Graph> {
     let mut uses_lastfm = false;
     let mut nodes: BTreeMap<Uuid, String> = BTreeMap::from([(root, root_name.clone())]);
@@ -150,8 +153,8 @@ async fn build(
         similar::SimilarStatus::Ready
     } else {
         // The root has no ranked edges. Start a job, and report whether one is on the way.
-        similar::request(state, root).await;
         let has_candidates = !similar::load_candidates(state, root).await?.is_empty();
+        similar::request(state, root, !has_candidates, may_rank).await;
         if has_candidates {
             similar::SimilarStatus::Candidates
         } else {

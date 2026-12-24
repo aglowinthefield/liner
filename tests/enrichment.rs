@@ -264,8 +264,8 @@ async fn similar_artists_pipeline() {
     let app = build_router(ranked.clone());
     let (status, body) = get_json(&app, &format!("/v1/artist/{root}/similar")).await;
     assert_eq!((status, body["status"].as_str()), (200, Some("candidates")));
-    // The hourly request guard for this artist is already set in Redis, so queue the job directly.
-    sqlx::query("INSERT INTO jobs (kind, mbid) VALUES ('similar', $1) ON CONFLICT DO NOTHING")
+    // Only a caller with an API key gets a ranking (see tests/llm_access.rs), so queue it directly.
+    sqlx::query("INSERT INTO jobs (kind, mbid, rank_requested) VALUES ('similar', $1, true)")
         .bind(root)
         .execute(&ranked.pool)
         .await

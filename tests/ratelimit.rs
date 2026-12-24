@@ -178,3 +178,38 @@ async fn a_batch_over_the_whole_limit_is_a_bad_request() {
     // Waiting would not help, so this is not a 429.
     assert_eq!(app(60).await.oneshot(req).await.unwrap().status(), 400);
 }
+
+#[tokio::test]
+async fn invalid_keys_use_up_the_anonymous_limit() {
+    let app = app(2).await;
+    let ip = unique_ip();
+    for expected in [401, 401, 429] {
+        let res = app
+            .clone()
+            .oneshot(get("/v1/match?artist=&album=", &ip, Some("lk_nope")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_ipv6_64_shares_one_limit() {
+    let app = app(2).await;
+    let network = uuid::Uuid::new_v4().as_u128() >> 64 << 64;
+    let address = |host: u128| std::net::Ipv6Addr::from_bits(network | host).to_string();
+    for (host, expected) in [(1, 400), (2, 400), (u64::MAX.into(), 429)] {
+        let res = app
+            .clone()
+            .oneshot(get("/v1/match?artist=&album=", &address(host), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected);
+    }
+    let next_network = std::net::Ipv6Addr::from_bits(network ^ (1 << 64)).to_string();
+    let res = app
+        .oneshot(get("/v1/match?artist=&album=", &next_network, None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+}

@@ -1,10 +1,14 @@
 //! Fixed-window rate limiting in Redis, keyed by API key or client IP.
 //!
 //! Requests with a valid `X-Liner-Key` header count against that key's limit.
-//! Everything else counts against the client IP at the anonymous limit.
+//! Everything else, including requests with an invalid key, counts against the client IP at the
+//! anonymous limit.
 //! A batch counts once per item. If Redis or Postgres fails, the request is let through.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -57,6 +61,8 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -
 pub struct Caller {
     subject: String,
     limit: u32,
+    /// True for a valid API key. Only these callers may trigger LLM ranking.
+    pub has_key: bool,
 }
 
 /// Counts `cost` requests against the caller's current minute. Returns the 429 to send if that
@@ -107,7 +113,33 @@ pub async fn charge_batch(state: &AppState, caller: &Caller, items: usize) -> Op
     }
 }
 
-async fn key_limit(state: &AppState, key: &str) -> Option<Caller> {
+/// The address an anonymous caller is counted under. One home connection usually gets a whole
+/// IPv6 `/64`, so every address in it shares a limit.
+fn ip_group(ip: &str) -> String {
+    match ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(v6)) => {
+            let network = v6.to_bits() >> 64 << 64;
+            format!("{}/64", Ipv6Addr::from_bits(network))
+        }
+        Ok(v4) => v4.to_string(),
+        Err(_) => ip.to_string(),
+    }
+}
+
+fn anonymous_caller(state: &AppState, req: &Request) -> Caller {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let ip = client_ip(req.headers(), peer, state.rate.trust_proxy);
+    Caller {
+        subject: format!("ip:{}", ip_group(&ip)),
+        limit: state.rate.anon_per_min,
+        has_key: false,
+    }
+}
+
+async fn caller_for_key(state: &AppState, key: &str) -> Option<Caller> {
     let row: Option<(i64, Option<i32>)> = sqlx::query_as(
         "SELECT id, rate_limit_per_min FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
     )
@@ -120,6 +152,7 @@ async fn key_limit(state: &AppState, key: &str) -> Option<Caller> {
     row.map(|(id, limit)| Caller {
         subject: format!("key:{id}"),
         limit: limit.map(|l| l as u32).unwrap_or(state.rate.key_per_min),
+        has_key: true,
     })
 }
 
@@ -134,33 +167,40 @@ pub async fn middleware(State(state): State<AppState>, mut req: Request, next: N
         .get(KEY_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let caller = match supplied_key {
-        Some(key) => match key_limit(&state, &key).await {
-            Some(found) => found,
-            None => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "invalid API key" })),
-                )
-                    .into_response()
-            }
-        },
-        None => {
-            let peer = req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0);
-            let ip = client_ip(req.headers(), peer, state.rate.trust_proxy);
-            Caller {
-                subject: format!("ip:{ip}"),
-                limit: state.rate.anon_per_min,
-            }
-        }
+    let key_caller = match &supplied_key {
+        Some(key) => caller_for_key(&state, key).await,
+        None => None,
     };
-
+    let bad_key = supplied_key.is_some() && key_caller.is_none();
+    let caller = key_caller.unwrap_or_else(|| anonymous_caller(&state, &req));
     if let Some(refusal) = charge(&state, &caller, 1).await {
         return refusal;
     }
+    if bad_key {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid API key" })),
+        )
+            .into_response();
+    }
     req.extensions_mut().insert(caller);
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ip_group;
+
+    #[test]
+    fn ipv6_addresses_are_grouped_by_64() {
+        assert_eq!(ip_group("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(ip_group("2001:db8:1:2::"), "2001:db8:1:2::/64");
+        assert_eq!(ip_group("2001:db8:1:3::1"), "2001:db8:1:3::/64");
+    }
+
+    #[test]
+    fn ipv4_addresses_stand_alone() {
+        assert_eq!(ip_group("203.0.113.7"), "203.0.113.7");
+        assert_eq!(ip_group("::ffff:203.0.113.7"), "203.0.113.7");
+    }
 }

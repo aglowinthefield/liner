@@ -155,8 +155,23 @@ async fn state() -> AppState {
 }
 
 async fn get_json(state: &AppState, uri: &str) -> (u16, Value) {
+    send(state, Request::get(uri)).await
+}
+
+/// Like [`get_json`], from a caller who may have the LLM rank artists.
+async fn get_json_with_key(state: &AppState, uri: &str) -> (u16, Value) {
+    let key = format!("lk_{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO api_keys (name, key_hash) VALUES ('test', $1)")
+        .bind(liner::ratelimit::hash_key(&key))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    send(state, Request::get(uri).header("x-liner-key", key)).await
+}
+
+async fn send(state: &AppState, request: axum::http::request::Builder) -> (u16, Value) {
     let res = build_router(state.clone())
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = res.status().as_u16();
@@ -335,7 +350,7 @@ async fn stored_errors_hold_no_keys_or_query_strings() {
         let (llm, _) = always(move || (status, format!("bad key {LLM_KEY}")).into_response()).await;
         state.llm = Some(Llm::new(&llm, LLM_KEY, "test-model", 1_000_000));
         let id = Uuid::new_v4();
-        get_json(&state, &format!("/v1/artist/{id}/similar")).await;
+        get_json_with_key(&state, &format!("/v1/artist/{id}/similar")).await;
         assert!(worker::run_one(&state).await.unwrap());
         let error = last_error(&state, id).await.unwrap();
         assert!(
@@ -387,24 +402,24 @@ async fn similar_artists_are_ranked_without_lastfm_and_again_once_it_answers() {
 
     let id = Uuid::new_v4();
     let uri = format!("/v1/artist/{id}/similar");
-    assert_eq!(get_json(&state, &uri).await.0, 202);
+    assert_eq!(get_json_with_key(&state, &uri).await.0, 202);
     assert!(worker::run_one(&state).await.unwrap());
-    let (_, body) = get_json(&state, &uri).await;
+    let (_, body) = get_json_with_key(&state, &uri).await;
     assert_eq!(body["status"], "ready");
     assert_eq!(body["similar"][0]["sources"], json!(["listenbrainz"]));
     assert_eq!(body["attribution"], json!([]));
 
     // The retry is refused too. It must not pay for the same ranking again.
     make_retry_due(&state, id).await;
-    assert_eq!(get_json(&state, &uri).await.1["status"], "ready");
+    assert_eq!(get_json_with_key(&state, &uri).await.1["status"], "ready");
     assert!(worker::run_one(&state).await.unwrap());
     assert_eq!(rankings.load(Ordering::SeqCst), 1);
 
     state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
     make_retry_due(&state, id).await;
-    assert_eq!(get_json(&state, &uri).await.1["status"], "ready");
+    assert_eq!(get_json_with_key(&state, &uri).await.1["status"], "ready");
     assert!(worker::run_one(&state).await.unwrap());
-    let (_, body) = get_json(&state, &uri).await;
+    let (_, body) = get_json_with_key(&state, &uri).await;
     assert_eq!(
         body["similar"][0]["sources"],
         json!(["lastfm", "listenbrainz"])

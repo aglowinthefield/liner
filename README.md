@@ -27,7 +27,7 @@ cargo test
 | `RATE_LIMIT_KEY_PER_MIN` | `1200` |
 | `LASTFM_API_KEY`, `FANART_API_KEY` | unset. Last.fm adds bios, tags and similar artists; fanart.tv adds artist images. Leave a key unset or blank to turn its source off. Data already stored is still served |
 | `LLM_API_KEY` | unset. Without a key, `/v1/artist/{mbid}/similar` returns unranked candidates |
-| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_DAILY_ARTIST_CAP` | `https://api.openai.com/v1`, `gpt-6.1-sol`, `200` |
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_DAILY_ARTIST_CAP` | `https://api.openai.com/v1`, `gpt-6.1-sol`, `20`. The cap counts artists per UTC day, in Postgres |
 | `ENRICH_JOB_INTERVAL_MS` | `1000`. Least time between two bio and image jobs, to go easy on Wikidata and Wikipedia |
 | `API_METRICS_PORT` | `9091`. The API serves `/metrics` here, not on `PORT` |
 | `WORKER_METRICS_PORT` | `9090`. The worker serves `/metrics` and `/healthz` here |
@@ -74,9 +74,11 @@ On the Droplet, Grafana Alloy sends these to Grafana Cloud, and `deploy/alerts.y
 
 ## Rate limits and API keys
 
-Anonymous clients get `RATE_LIMIT_ANON_PER_MIN` requests per minute per IP. Clients that send a valid `X-Liner-Key` header get `RATE_LIMIT_KEY_PER_MIN`, or the key's own limit. Over the limit, liner returns `429` with `Retry-After`.
+Anonymous clients get `RATE_LIMIT_ANON_PER_MIN` requests per minute per IPv4 address or IPv6 `/64`. Clients that send a valid `X-Liner-Key` header get `RATE_LIMIT_KEY_PER_MIN`, or the key's own limit. Over the limit, liner returns `429` with `Retry-After`.
 
-`/v1/match/batch` and `/v1/entities/names` count one request per item, so 100 albums use 100 of the limit. A batch bigger than the whole limit gets `400`, because waiting would not help. Requests that are refused still count.
+`/v1/match/batch` and `/v1/entities/names` count one request per item, so 100 albums use 100 of the limit. A batch bigger than the whole limit gets `400`, because waiting would not help. Requests that are refused still count. A request with an invalid key gets `401` and counts as anonymous.
+
+Only a request with a valid key makes the LLM rank an artist's similar artists. Anonymous clients get the stored ranking, or unranked `candidates` if there is none.
 
 ```bash
 cargo run -- key create mu 2000   # prints the key once

@@ -2,14 +2,14 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
 use super::model::{self, SimilarResponse, SimilarStatus};
-use crate::{artist::model::get_artist, musicbrainz, sources::lastfm, AppState};
+use crate::{artist::model::get_artist, musicbrainz, ratelimit, sources::lastfm, AppState};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct SimilarParams {
@@ -30,6 +30,7 @@ pub struct SimilarParams {
 )]
 pub async fn get_similar(
     State(state): State<AppState>,
+    Extension(caller): Extension<ratelimit::Caller>,
     Path(mbid): Path<Uuid>,
     Query(params): Query<SimilarParams>,
 ) -> impl IntoResponse {
@@ -39,7 +40,7 @@ pub async fn get_similar(
         Err(e) => return musicbrainz::error_response(&e, "artist"),
     };
     let limit = params.limit.unwrap_or(20).clamp(1, 50);
-    match model::lookup(&state, mbid, limit).await {
+    match model::lookup(&state, mbid, limit, caller.has_key).await {
         Ok((status, similar)) => {
             let code = if status == SimilarStatus::Pending {
                 StatusCode::ACCEPTED

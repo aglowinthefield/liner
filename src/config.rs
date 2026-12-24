@@ -60,7 +60,7 @@ impl Config {
             llm_base_url: var("LLM_BASE_URL", "https://api.openai.com/v1"),
             llm_api_key: optional("LLM_API_KEY"),
             llm_model: var("LLM_MODEL", "gpt-6.1-sol"),
-            llm_daily_artist_cap: parse("LLM_DAILY_ARTIST_CAP", 200),
+            llm_daily_artist_cap: parse("LLM_DAILY_ARTIST_CAP", 20),
             enrich_interval_ms: parse("ENRICH_JOB_INTERVAL_MS", 1000),
             api_metrics_port: parse("API_METRICS_PORT", 9091),
             worker_metrics_port: parse("WORKER_METRICS_PORT", 9090),
@@ -70,12 +70,17 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::not_blank;
+    use super::*;
 
     #[test]
     fn a_blank_key_counts_as_unset() {
         assert_eq!(not_blank(None), None);
         assert_eq!(not_blank(Some(" ".into())), None);
         assert_eq!(not_blank(Some("key".into())), Some("key".into()));
+    }
+
+    #[test]
+    fn the_llm_ranks_20_artists_a_day_by_default() {
+        assert_eq!(Config::from_env().llm_daily_artist_cap, 20);
     }
 }
