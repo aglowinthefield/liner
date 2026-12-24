@@ -1,0 +1,160 @@
+// Grafana Alloy on the liner Droplet: host, container, and liner metrics plus
+// container and journal logs, pushed to Grafana Cloud. Outbound only.
+// Adapted from mb-mirror. Credentials come from /etc/liner/env.
+
+prometheus.remote_write "cloud" {
+	endpoint {
+		url = sys.env("GRAFANA_PROM_URL")
+
+		basic_auth {
+			username = sys.env("GRAFANA_PROM_USER")
+			password = sys.env("GRAFANA_CLOUD_TOKEN")
+		}
+	}
+	external_labels = {instance = "liner"}
+}
+
+loki.write "cloud" {
+	endpoint {
+		url = sys.env("GRAFANA_LOKI_URL") + "/loki/api/v1/push"
+
+		basic_auth {
+			username = sys.env("GRAFANA_LOKI_USER")
+			password = sys.env("GRAFANA_CLOUD_TOKEN")
+		}
+	}
+	external_labels = {instance = "liner"}
+}
+
+// --- host --------------------------------------------------------------------
+
+prometheus.exporter.unix "host" {
+	procfs_path = "/host/proc"
+	sysfs_path  = "/host/sys"
+	rootfs_path = "/host/root"
+	// Alloy has its own network namespace, so these would describe the container.
+	disable_collectors = ["netclass", "netdev", "netstat", "sockstat"]
+
+	filesystem {
+		mount_points_exclude = "^/(dev|proc|run|sys|var/lib/docker/.+)($|/)"
+		fs_types_exclude     = "^(overlay|tmpfs|squashfs|nsfs|autofs|proc|sysfs|cgroup2?)$"
+	}
+}
+
+discovery.relabel "host" {
+	targets = prometheus.exporter.unix.host.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "integrations/node_exporter"
+	}
+}
+
+prometheus.scrape "host" {
+	targets         = discovery.relabel.host.output
+	scrape_interval = "60s"
+	forward_to      = [prometheus.remote_write.cloud.receiver]
+}
+
+// --- containers --------------------------------------------------------------
+
+prometheus.exporter.cadvisor "docker" {
+	docker_only            = true
+	store_container_labels = false
+	enabled_metrics        = ["cpu", "memory", "network", "diskIO"]
+}
+
+discovery.relabel "docker" {
+	targets = prometheus.exporter.cadvisor.docker.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "integrations/docker"
+	}
+}
+
+prometheus.scrape "docker" {
+	targets         = discovery.relabel.docker.output
+	scrape_interval = "60s"
+	forward_to      = [prometheus.relabel.docker.receiver]
+}
+
+// Keep the series count inside the free tier: only the headline metrics.
+prometheus.relabel "docker" {
+	rule {
+		source_labels = ["__name__"]
+		regex         = "container_(cpu_usage_seconds_total|memory_working_set_bytes|memory_rss|network_(receive|transmit)_bytes_total|fs_(reads|writes)_bytes_total|last_seen)"
+		action        = "keep"
+	}
+	forward_to = [prometheus.remote_write.cloud.receiver]
+}
+
+// --- liner -------------------------------------------------------------------
+// The job names match the ones in alerts.yml.
+
+prometheus.scrape "liner" {
+	targets = [
+		{"__address__" = "liner-api:9091", "job" = "liner-api", "instance" = "liner"},
+		{"__address__" = "liner-worker:9090", "job" = "liner-worker", "instance" = "liner"},
+	]
+	scrape_interval = "60s"
+	forward_to      = [prometheus.remote_write.cloud.receiver]
+}
+
+// --- logs --------------------------------------------------------------------
+
+// A second layer: liner and Caddy already keep keys out of their logs.
+loki.process "redact" {
+	stage.replace {
+		expression = "(?i)(?:api_key|x-liner-key)[^a-z0-9]+([^\\s&\"'\\]\\\\)]+)"
+		replace    = "REDACTED"
+	}
+	forward_to = [loki.write.cloud.receiver]
+}
+
+discovery.docker "containers" {
+	host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+	targets = discovery.docker.containers.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "service"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+}
+
+loki.source.docker "containers" {
+	host          = "unix:///var/run/docker.sock"
+	targets       = discovery.docker.containers.targets
+	relabel_rules = discovery.relabel.containers.rules
+	labels        = {job = "docker"}
+	forward_to    = [loki.process.redact.receiver]
+}
+
+loki.relabel "journal" {
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		target_label  = "unit"
+	}
+
+	rule {
+		source_labels = ["__journal_priority_keyword"]
+		target_label  = "level"
+	}
+	forward_to = []
+}
+
+loki.source.journal "host" {
+	path          = "/var/log/journal"
+	relabel_rules = loki.relabel.journal.rules
+	labels        = {job = "systemd-journal"}
+	forward_to    = [loki.process.redact.receiver]
+}

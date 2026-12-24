@@ -27,6 +27,7 @@ pub struct Config {
     pub llm_model: String,
     pub llm_daily_artist_cap: u32,
     pub enrich_interval_ms: u64,
+    pub api_metrics_port: u16,
     pub worker_metrics_port: u16,
 }
 
@@ -51,6 +52,7 @@ impl Config {
             llm_model: var("LLM_MODEL", "gpt-6.1-sol"),
             llm_daily_artist_cap: parse("LLM_DAILY_ARTIST_CAP", 200),
             enrich_interval_ms: parse("ENRICH_JOB_INTERVAL_MS", 1000),
+            api_metrics_port: parse("API_METRICS_PORT", 9091),
             worker_metrics_port: parse("WORKER_METRICS_PORT", 9090),
         }
     }

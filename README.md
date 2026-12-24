@@ -29,7 +29,13 @@ cargo test
 | `LLM_API_KEY` | unset. Without a key, `/v1/artist/{mbid}/similar` returns unranked candidates |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_DAILY_ARTIST_CAP` | `https://api.openai.com/v1`, `gpt-6.1-sol`, `200` |
 | `ENRICH_JOB_INTERVAL_MS` | `1000`. Least time between two bio and image jobs, to go easy on Wikidata and Wikipedia |
+| `API_METRICS_PORT` | `9091`. The API serves `/metrics` here, not on `PORT` |
 | `WORKER_METRICS_PORT` | `9090`. The worker serves `/metrics` and `/healthz` here |
+| `GIT_COMMIT` | Set in the image by CI. `/healthz` reports it |
+
+## Health
+
+`/healthz` checks Postgres and Redis at most once a second and reports the running commit. It returns `503` when either is down.
 
 ## The job queue
 
@@ -43,7 +49,7 @@ Metrics, on the API's `/metrics` (queue gauges) and the worker's (counters):
 - `liner_jobs_total{kind,outcome}` with outcome `done`, `retry`, `failed`, or `deferred`, and `liner_job_duration_seconds{kind}`
 - `liner_source_requests_total{source,outcome}` and `liner_llm_requests_total{outcome}`
 
-`infra/monitoring.ts` adds the ServiceMonitors, a `liner` dashboard in Grafana, and alert rules to the halfnotes monitoring stack.
+On the Droplet, Grafana Alloy sends these to Grafana Cloud, and `deploy/alerts.yml` holds the alert rules.
 
 ## Rate limits and API keys
 
@@ -55,7 +61,9 @@ cargo run -- key create mu 2000   # prints the key once
 
 ## Deploy
 
-CI builds the image and runs `pulumi up` in `infra/` on every push to `main`. The stack deploys onto the halfnotes `dev` cluster. It expects a `liner` role and database in the in-cluster Postgres, and the ingress, cert-manager, and `letsencrypt` issuer from the halfnotes stack.
+On every push to `main`, CI pushes the image to GHCR and deploys it to a Droplet over SSH. The job fails unless `/healthz` shows the new commit. CI doesn't update the Droplet's copy of `deploy/`; you do. See [`deploy/`](deploy/README.md) for the stack, setup, and rollback.
+
+Nothing runs `infra/` anymore. It describes the old Kubernetes deployment, and stays until that is destroyed. Don't run `pulumi up` there: it would point the `liner` DNS record back at the cluster.
 
 ## License
 

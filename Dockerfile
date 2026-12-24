@@ -12,5 +12,7 @@ RUN touch src/main.rs && cargo build --release
 
 FROM alpine:3.21
 COPY --from=build /app/target/release/liner /usr/local/bin/
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=$GIT_COMMIT
 EXPOSE 3002
 CMD ["liner", "serve"]

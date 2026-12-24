@@ -71,7 +71,7 @@ async fn key_limit(state: &AppState, key: &str) -> Option<(String, u32)> {
 
 pub async fn middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if path == "/healthz" || path == "/metrics" {
+    if path == "/healthz" {
         return next.run(req).await;
     }
 

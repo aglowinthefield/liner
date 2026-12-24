@@ -1,5 +1,5 @@
 use liner::{
-    build_router,
+    build_metrics_router, build_router,
     cache::Cache,
     config::Config,
     db,
@@ -64,11 +64,12 @@ async fn app_state(config: &Config, pool: sqlx::PgPool) -> anyhow::Result<AppSta
 
 async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     let state = app_state(&config, pool).await?;
-    let app = build_router(state).merge(
+    let app = build_router(state.clone()).merge(
         Scalar::with_url("/scalar", ApiDoc::openapi())
             .custom_html(include_str!("../res/scalar.html")),
     );
 
+    serve_metrics(config.api_metrics_port, build_metrics_router(state)).await?;
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", config.port)).await?;
     tracing::info!(
         "liner listening on 0.0.0.0:{}, docs at /scalar",
@@ -82,6 +83,17 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Serves `app` on its own port in the background.
+async fn serve_metrics(port: u16, app: axum::Router) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("metrics server on port {port} stopped: {e}");
+        }
+    });
+    Ok(())
+}
+
 async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     let state = app_state(&config, pool).await?;
     liner::metrics::install();
@@ -90,14 +102,9 @@ async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
             "/metrics",
             axum::routing::get(liner::metrics::worker_metrics_handler),
         )
-        .route("/healthz", axum::routing::get(liner::health::healthz));
-    let listener =
-        tokio::net::TcpListener::bind(format!("0.0.0.0:{}", config.worker_metrics_port)).await?;
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            tracing::error!("worker metrics server stopped: {e}");
-        }
-    });
+        .route("/healthz", liner::health::route())
+        .with_state(state.clone());
+    serve_metrics(config.worker_metrics_port, app).await?;
     let settings = liner::worker::WorkerConfig {
         enrich_interval: std::time::Duration::from_millis(config.enrich_interval_ms),
     };

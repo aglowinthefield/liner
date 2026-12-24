@@ -1,4 +1,4 @@
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
@@ -14,8 +14,20 @@ pub struct Cache {
 impl Cache {
     pub async fn connect(redis_url: &str) -> anyhow::Result<Self> {
         let client = redis::Client::open(redis_url)?;
-        let conn = ConnectionManager::new(client).await?;
+        // Requests wait while a reconnect retries, so give up quickly and let the next one try.
+        // The default retries for minutes, with 60 seconds between attempts.
+        let config = ConnectionManagerConfig::new()
+            .set_number_of_retries(1)
+            .set_max_delay(1000)
+            .set_connection_timeout(Duration::from_secs(1));
+        let conn = ConnectionManager::new_with_config(client, config).await?;
         Ok(Self { conn })
+    }
+
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        let mut conn = self.conn.clone();
+        redis::cmd("PING").exec_async(&mut conn).await?;
+        Ok(())
     }
 
     pub async fn get_or_fetch<T, F, Fut>(&self, key: &str, fetch: F) -> anyhow::Result<T>

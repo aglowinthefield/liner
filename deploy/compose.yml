@@ -1,0 +1,158 @@
+# The Droplet's whole stack: liner, halfnotes, and the services they share.
+# `deploy.sh` runs it and supplies the image tag. Secrets come from /etc/liner/env.
+name: liner-droplet
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-liner: &liner
+  <<: *service
+  image: ghcr.io/aglowinthefield/liner:${LINER_TAG:-none}
+  mem_limit: 256m
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  environment:
+    DATABASE_URL: postgres://liner:${LINER_DB_PASSWORD:?}@postgres:5432/liner
+    REDIS_URL: redis://redis:6379/0
+    # No value means Compose passes these on only when the env file sets them.
+    LASTFM_API_KEY:
+    FANART_API_KEY:
+    LLM_API_KEY:
+    LLM_DAILY_ARTIST_CAP: 20
+
+services:
+  # --- shared, deployed with liner ---
+
+  caddy:
+    <<: *service
+    image: caddy:2.11-alpine
+    ports: ["443:443"]
+    volumes:
+      # A directory, because a mounted file would keep its old content after it is replaced.
+      - ./caddy:/etc/caddy:ro
+      - /etc/liner/tls:/tls:ro
+      - caddy-data:/data
+
+  postgres:
+    <<: *service
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      LINER_DB_PASSWORD: ${LINER_DB_PASSWORD:?}
+      HALFNOTES_DB_PASSWORD: ${HALFNOTES_DB_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-apps.sh:ro
+    healthcheck:
+      # Over TCP, because the first start runs a socket-only server while it creates the databases.
+      test: pg_isready -q -h 127.0.0.1 -U postgres
+      interval: 10s
+      start_period: 60s
+      start_interval: 1s
+
+  redis:
+    <<: *service
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save "" --appendonly no
+    tmpfs: /data
+    healthcheck:
+      test: redis-cli ping
+      interval: 10s
+      start_period: 30s
+      start_interval: 1s
+
+  # Runs when the env file sets COMPOSE_PROFILES=monitoring.
+  alloy:
+    <<: *service
+    profiles: [monitoring]
+    image: grafana/alloy:v1.21.2
+    hostname: liner
+    pid: host
+    privileged: true
+    mem_limit: 384m
+    environment:
+      GRAFANA_PROM_URL: ${GRAFANA_PROM_URL:-}
+      GRAFANA_PROM_USER: ${GRAFANA_PROM_USER:-}
+      GRAFANA_LOKI_URL: ${GRAFANA_LOKI_URL:-}
+      GRAFANA_LOKI_USER: ${GRAFANA_LOKI_USER:-}
+      GRAFANA_CLOUD_TOKEN: ${GRAFANA_CLOUD_TOKEN:-}
+    command: run /etc/alloy/config.alloy --storage.path=/var/lib/alloy/data
+    volumes:
+      - ./alloy:/etc/alloy:ro
+      - alloy-data:/var/lib/alloy/data
+      - /:/host/root:ro,rslave
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+      - /run/udev/data:/run/udev/data:ro
+      - /var/log/journal:/var/log/journal:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+
+  # --- liner ---
+
+  liner-api:
+    <<: *liner
+    command: liner serve
+    healthcheck:
+      test: wget -qO /dev/null http://127.0.0.1:3002/healthz
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 1s
+
+  liner-worker:
+    <<: *liner
+    command: liner worker
+    healthcheck:
+      test: wget -qO /dev/null http://127.0.0.1:9090/healthz
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 1s
+
+  # --- halfnotes ---
+  # The profile keeps a liner deploy from starting these. halfnotes's CI deploys them.
+
+  halfnotes-api:
+    <<: *service
+    profiles: [halfnotes]
+    image: ghcr.io/aglowinthefield/halfnotes-api:${HALFNOTES_TAG:-none}
+    mem_limit: 256m
+    environment:
+      DATABASE_URL: postgres://halfnotes:${HALFNOTES_DB_PASSWORD:?}@postgres:5432/halfnotes
+      REDIS_URL: redis://redis:6379/1
+      JWT_SECRET: ${HALFNOTES_JWT_SECRET:-}
+    healthcheck:
+      test: wget -qO /dev/null http://127.0.0.1:3001/health
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 1s
+
+  halfnotes-web:
+    <<: *service
+    profiles: [halfnotes]
+    image: ghcr.io/aglowinthefield/halfnotes-web:${HALFNOTES_TAG:-none}
+    mem_limit: 128m
+    environment:
+      API_UPSTREAM: http://halfnotes-api:3001
+      API_RESOLVER: 127.0.0.11
+    healthcheck:
+      test: wget -qO /dev/null http://127.0.0.1:3000/
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 1s
+
+volumes:
+  pgdata:
+  caddy-data:
+  alloy-data:

@@ -28,48 +28,44 @@ jobs:
     needs: test
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    env:
-      REGISTRY: registry.digitalocean.com/halfnotes
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
-      - uses: digitalocean/action-doctl@v2
+      - uses: docker/login-action@v3
         with:
-          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
-      - run: doctl registry login --expiry-seconds 1200
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
       - name: Build and push
         run: |
           docker buildx build \
             --cache-from type=gha --cache-to type=gha,mode=max \
             --push \
-            -t $REGISTRY/liner:${{ github.sha }} \
-            -t $REGISTRY/liner:latest .
+            --build-arg GIT_COMMIT=${{ github.sha }} \
+            -t ghcr.io/aglowinthefield/liner:${{ github.sha }} .
 
   deploy:
     needs: image
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency: deploy
+    permissions: {}
     steps:
-      - uses: actions/checkout@v4
-      - uses: digitalocean/action-doctl@v2
-        with:
-          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
-      - name: Configure kubectl
-        run: |
-          CLUSTER=$(doctl kubernetes cluster list --format Name --no-header | grep halfnotes-dev | head -1)
-          doctl kubernetes cluster kubeconfig save "$CLUSTER"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - uses: pulumi/actions@v5
-      - name: Install infra dependencies
-        working-directory: infra
-        run: npm ci
+      # The Droplet forces this key to run `deploy/deploy.sh liner`, which reads the commit from
+      # the SSH command and fails unless /healthz shows it. This log is public, so the address is a
+      # secret, and the script prints only stages.
       - name: Deploy
-        working-directory: infra
         env:
-          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
-          pulumi config set image registry.digitalocean.com/halfnotes/liner:${{ github.sha }} -s dev
-          pulumi up --yes -s dev
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=30 "deploy@$DEPLOY_HOST" "$GITHUB_SHA"

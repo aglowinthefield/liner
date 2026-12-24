@@ -106,7 +106,7 @@ pub struct ApiDoc;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/healthz", get(health::healthz))
+        .route("/healthz", health::route())
         .route("/v1/artist/{mbid}", get(artist::handlers::get_artist))
         .route(
             "/v1/artist/{mbid}/similar",
@@ -122,11 +122,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/match", get(album_match::handlers::match_album))
         .route("/v1/match/batch", post(album_match::handlers::match_batch))
         .route("/v1/entities/names", post(entities::names))
-        .route("/metrics", get(metrics::metrics_handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             ratelimit::middleware,
         ))
         .layer(metrics::layer())
+        .with_state(state)
+}
+
+/// The API's `/metrics`, served on `API_METRICS_PORT` so the public port never exposes it.
+pub fn build_metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics::metrics_handler))
         .with_state(state)
 }
