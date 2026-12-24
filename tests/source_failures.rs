@@ -748,7 +748,11 @@ async fn a_request_that_loses_a_race_reports_the_other_requests_job() {
             }
             other.commit().await.unwrap();
         };
-        let ((_, body), ()) = tokio::join!(get_json(&state, &uri), commit_once_it_waits);
+        let ((_, body), ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(get_json(&state, &uri), commit_once_it_waits)
+        })
+        .await
+        .expect("the request never waited for the other one's rows");
         assert_eq!(body["enrichment"], expected);
     }
 }
