@@ -133,7 +133,7 @@ async fn fetch_label(base_url: &str, mbid: Uuid) -> Result<LabelDetail> {
     ];
 
     let (label, browse) = tokio::join!(
-        musicbrainz::get_json::<WsLabelLookup>(&label_url, &[("fmt", "json")]),
+        musicbrainz::get_entity::<WsLabelLookup>(&label_url, &[("fmt", "json")]),
         musicbrainz::get_json::<WsReleaseBrowse>(&browse_url, &browse_query),
     );
     let (label, browse) = (label?, browse?);

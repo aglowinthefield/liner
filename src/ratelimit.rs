@@ -61,14 +61,15 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -
 pub struct Caller {
     subject: String,
     limit: u32,
+    /// The minute since 1970 in which the middleware charged the request.
+    admitted: i64,
     /// True for a valid API key. Only these callers may trigger LLM ranking.
     pub has_key: bool,
 }
 
-/// Counts `cost` requests against the caller's current minute. Returns the 429 to send if that
-/// goes over the limit. Refused requests count too.
-async fn charge(state: &AppState, caller: &Caller, cost: u64) -> Option<Response> {
-    let now = chrono::Utc::now().timestamp();
+/// Counts `cost` requests against the caller's limit for the minute of `now`, a Unix time.
+/// Returns the 429 to send if that goes over the limit. Refused requests count too.
+async fn charge(state: &AppState, caller: &Caller, now: i64, cost: u64) -> Option<Response> {
     let redis_key = format!("liner:rl:{}:{}", caller.subject, now / 60);
     match state.cache.incr_window(&redis_key, cost, WINDOW).await {
         Ok(count) if count > u64::from(caller.limit) => {
@@ -90,8 +91,8 @@ async fn charge(state: &AppState, caller: &Caller, cost: u64) -> Option<Response
     }
 }
 
-/// Charges a batch for every item after the first, which the middleware already counted.
-/// Returns the response to send if the caller can't afford the batch.
+/// Charges a batch for every item, less the one request the middleware already counted. Returns
+/// the response to send if the caller can't afford the batch.
 pub async fn charge_batch(state: &AppState, caller: &Caller, items: usize) -> Option<Response> {
     // Waiting never helps a batch bigger than the limit, so don't answer 429.
     if items > caller.limit as usize {
@@ -107,9 +108,20 @@ pub async fn charge_batch(state: &AppState, caller: &Caller, items: usize) -> Op
                 .into_response(),
         );
     }
-    match items as u64 {
-        0 | 1 => None,
-        n => charge(state, caller, n - 1).await,
+    let now = chrono::Utc::now().timestamp();
+    match batch_cost(items as u64, caller.admitted, now / 60) {
+        0 => None,
+        cost => charge(state, caller, now, cost).await,
+    }
+}
+
+/// What a batch still owes in this `minute`. If a new minute began while the body arrived, the
+/// request counted in the `admitted` minute, so all the items count in this one.
+fn batch_cost(items: u64, admitted: i64, minute: i64) -> u64 {
+    if admitted == minute {
+        items.saturating_sub(1)
+    } else {
+        items
     }
 }
 
@@ -126,7 +138,7 @@ fn ip_group(ip: &str) -> String {
     }
 }
 
-fn anonymous_caller(state: &AppState, req: &Request) -> Caller {
+fn anonymous_caller(state: &AppState, req: &Request, now: i64) -> Caller {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -135,11 +147,12 @@ fn anonymous_caller(state: &AppState, req: &Request) -> Caller {
     Caller {
         subject: format!("ip:{}", ip_group(&ip)),
         limit: state.rate.anon_per_min,
+        admitted: now / 60,
         has_key: false,
     }
 }
 
-async fn caller_for_key(state: &AppState, key: &str) -> Option<Caller> {
+async fn caller_for_key(state: &AppState, key: &str, now: i64) -> Option<Caller> {
     let row: Option<(i64, Option<i32>)> = sqlx::query_as(
         "SELECT id, rate_limit_per_min FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
     )
@@ -152,6 +165,7 @@ async fn caller_for_key(state: &AppState, key: &str) -> Option<Caller> {
     row.map(|(id, limit)| Caller {
         subject: format!("key:{id}"),
         limit: limit.map(|l| l as u32).unwrap_or(state.rate.key_per_min),
+        admitted: now / 60,
         has_key: true,
     })
 }
@@ -167,13 +181,14 @@ pub async fn middleware(State(state): State<AppState>, mut req: Request, next: N
         .get(KEY_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let now = chrono::Utc::now().timestamp();
     let key_caller = match &supplied_key {
-        Some(key) => caller_for_key(&state, key).await,
+        Some(key) => caller_for_key(&state, key, now).await,
         None => None,
     };
     let bad_key = supplied_key.is_some() && key_caller.is_none();
-    let caller = key_caller.unwrap_or_else(|| anonymous_caller(&state, &req));
-    if let Some(refusal) = charge(&state, &caller, 1).await {
+    let caller = key_caller.unwrap_or_else(|| anonymous_caller(&state, &req, now));
+    if let Some(refusal) = charge(&state, &caller, now, 1).await {
         return refusal;
     }
     if bad_key {
@@ -189,7 +204,14 @@ pub async fn middleware(State(state): State<AppState>, mut req: Request, next: N
 
 #[cfg(test)]
 mod tests {
-    use super::ip_group;
+    use super::{batch_cost, ip_group};
+
+    #[test]
+    fn a_batch_counts_in_one_minute() {
+        assert_eq!(batch_cost(100, 7, 7), 99);
+        assert_eq!(batch_cost(100, 7, 8), 100);
+        assert_eq!(batch_cost(0, 7, 7), 0);
+    }
 
     #[test]
     fn ipv6_addresses_are_grouped_by_64() {

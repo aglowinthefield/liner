@@ -51,7 +51,7 @@ impl ListenBrainz {
             ]);
         let resp = super::send("listenbrainz", request).await?;
         super::check_status("listenbrainz", resp.status())?;
-        let mut found: Vec<SimilarArtist> = super::read_json(resp).await?;
+        let mut found: Vec<SimilarArtist> = super::read_json("listenbrainz", resp).await?;
         found.retain(|a| a.artist_mbid != mbid);
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
         Ok(found)

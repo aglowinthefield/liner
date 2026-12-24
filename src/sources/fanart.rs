@@ -63,7 +63,7 @@ impl Fanart {
             return Ok(vec![]);
         }
         super::check_status("fanart", resp.status())?;
-        let body: Response = super::read_json(resp).await?;
+        let body: Response = super::read_json("fanart", resp).await?;
         let mut out = Vec::new();
         for (kind, entries) in [
             ("primary", body.artistthumb),

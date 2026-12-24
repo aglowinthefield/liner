@@ -21,7 +21,7 @@ use crate::{
 };
 
 const WIKIPEDIA_LICENSE: &str = "CC BY-SA 4.0";
-const MAX_AGE_DAYS: i32 = 30;
+const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MISS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const FANART_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -78,49 +78,35 @@ pub enum EnrichmentStatus {
     Failed,
 }
 
-const FAILED_RETRY_SECS: f64 = 60.0 * 60.0;
-
-/// What is stored for the artist now. Queues a job to fetch more if nothing recent has run,
-/// so the response never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv.
+/// What is stored for the artist now. Queues a job to fetch more if one is due, so the response
+/// never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv.
 pub async fn lookup(state: &AppState, mbid: Uuid) -> (Enrichment, EnrichmentStatus) {
-    let stored = match load(state, mbid).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::warn!("loading stored enrichment for {mbid} failed: {e}");
-            Enrichment::default()
-        }
-    };
-    match status(state, mbid).await {
-        Ok(s) => (stored, s),
-        Err(e) => {
-            tracing::warn!("checking enrichment jobs for {mbid} failed: {e}");
-            (stored, EnrichmentStatus::Failed)
-        }
-    }
+    // Before the data is read, so a job that finishes in between can't make an answer without
+    // its results look complete.
+    let status = status(state, mbid).await.unwrap_or_else(|e| {
+        tracing::warn!("checking the enrichment of {mbid} failed: {e}");
+        EnrichmentStatus::Failed
+    });
+    let stored = load(state, mbid).await.unwrap_or_else(|e| {
+        tracing::warn!("loading stored enrichment for {mbid} failed: {e}");
+        Enrichment::default()
+    });
+    (stored, status)
 }
 
 async fn status(state: &AppState, mbid: Uuid) -> anyhow::Result<EnrichmentStatus> {
-    let max_age_secs = f64::from(MAX_AGE_DAYS) * 86_400.0;
-    let latest = jobs::latest(&state.pool, jobs::KIND_ENRICH, mbid).await?;
-    let failed = latest
-        .as_ref()
-        .is_some_and(|l| l.status == "failed" && l.age_secs < FAILED_RETRY_SECS);
-    let queue = latest.as_ref().is_none_or(|l| match l.status.as_str() {
-        "pending" | "running" => false,
-        "done" => l.retry_due || l.age_secs >= max_age_secs,
-        _ => !failed,
-    });
-    if queue {
-        jobs::enqueue(&state.pool, jobs::KIND_ENRICH, mbid).await?;
-    }
+    let progress = jobs::request(&state.pool, jobs::KIND_ENRICH, mbid, false).await?;
     // An artist that was complete stays complete while another job looks for what was missing.
-    let done_age = latest.and_then(|l| l.done_age_secs);
-    Ok(if done_age.is_some_and(|age| age < max_age_secs) {
+    let complete = progress
+        .finished_age_secs
+        .is_some_and(|age| age < MAX_AGE.as_secs_f64());
+    Ok(if complete {
         EnrichmentStatus::Complete
-    } else if failed {
-        EnrichmentStatus::Failed
-    } else {
+    } else if progress.active {
         EnrichmentStatus::Pending
+    } else {
+        // Nothing finished and nothing is due, so the last job failed and waits for its retry.
+        EnrichmentStatus::Failed
     })
 }
 
@@ -168,25 +154,36 @@ pub async fn run_job(state: &AppState, mbid: Uuid) -> anyhow::Result<Option<Miss
             None => {}
         }
     }
-    sources::settle(answered, failures)
+    let missing = sources::settle(answered, failures)?;
+    let next_in = missing.as_ref().map_or(MAX_AGE, |m| m.retry_in);
+    let mut conn = state.pool.acquire().await?;
+    jobs::sources_asked(&mut conn, jobs::KIND_ENRICH, mbid, next_in, false).await?;
+    Ok(missing)
 }
 
-async fn bio_is_fresh(state: &AppState, mbid: Uuid, source: &str) -> bool {
-    sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM artist_bios WHERE mbid = $1 AND source = $2 AND fetched_at > now() - make_interval(days => $3)",
+/// Whether a recent answer from `source` is stored. Last.fm can send tags without a bio.
+async fn is_fresh(state: &AppState, mbid: Uuid, source: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM (
+                 SELECT mbid, source, fetched_at FROM artist_bios
+                 UNION ALL
+                 SELECT mbid, source, fetched_at FROM artist_tags
+             ) stored
+             WHERE mbid = $1 AND source = $2
+               AND fetched_at > now() - make_interval(secs => $3))",
     )
     .bind(mbid)
     .bind(source)
-    .bind(MAX_AGE_DAYS)
-    .fetch_optional(&state.pool)
+    .bind(MAX_AGE.as_secs_f64())
+    .fetch_one(&state.pool)
     .await
-    .unwrap_or(None)
-    .is_some()
+    .unwrap_or(false)
 }
 
 async fn ensure_wikipedia(state: &AppState, mbid: Uuid, qid: &str) -> anyhow::Result<()> {
     let miss_key = format!("liner:enrich:miss:wikipedia:{mbid}");
-    if bio_is_fresh(state, mbid, "wikipedia").await || state.cache.is_marked(&miss_key).await {
+    if is_fresh(state, mbid, "wikipedia").await || state.cache.is_marked(&miss_key).await {
         return Ok(());
     }
     match state.wiki.summary_for_qid(qid).await? {
@@ -221,7 +218,7 @@ async fn ensure_wikipedia(state: &AppState, mbid: Uuid, qid: &str) -> anyhow::Re
 
 async fn ensure_lastfm(state: &AppState, lastfm: &Lastfm, mbid: Uuid) -> anyhow::Result<()> {
     let miss_key = format!("liner:enrich:miss:lastfm:{mbid}");
-    if bio_is_fresh(state, mbid, "lastfm").await || state.cache.is_marked(&miss_key).await {
+    if is_fresh(state, mbid, "lastfm").await || state.cache.is_marked(&miss_key).await {
         return Ok(());
     }
     match lastfm.artist_info(mbid).await? {

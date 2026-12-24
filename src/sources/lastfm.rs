@@ -5,14 +5,26 @@ use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{Attribution, Gate, RateLimited, Refused};
+use super::{Attribution, Described, Gate, RateLimited, Refused};
 
 pub const LICENSE: &str = "CC BY-SA 3.0";
 
 const ARTIST_NOT_FOUND: i64 = 6;
 const RATE_LIMIT_EXCEEDED: i64 = 29;
-/// Authentication failed, invalid key, suspended key, and Pro subscription required.
-const REFUSALS: [i64; 4] = [4, 10, 26, 33];
+/// The error codes that turn our key down.
+const REFUSALS: [(i64, &str); 4] = [
+    (4, "authentication failed"),
+    (10, "invalid API key"),
+    (26, "suspended API key"),
+    (33, "the key's owner needs a Pro subscription"),
+];
+
+// Last.fm documents no limits for these. With them, one artist takes up about 100 kB at most, so
+// no single answer can use up the storage that Last.fm's terms allow (see `lastfm_cap`).
+const MAX_SUMMARY_CHARS: usize = 4000;
+const MAX_NAME_CHARS: usize = 200;
+const MAX_URL_BYTES: usize = 1000;
+const MAX_TAGS: usize = 10;
 
 #[derive(Clone)]
 pub struct Lastfm {
@@ -168,9 +180,11 @@ impl Lastfm {
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let body = super::read_json::<serde_json::Value>(resp).await;
-        if let Some((code, message)) = body.as_ref().ok().and_then(error_in) {
-            let message = message.replace(&self.api_key, "[key]");
+        let body = super::read_json::<serde_json::Value>("lastfm", resp).await;
+        // The error's message is left out, because it can quote the key or the request.
+        let code = body.as_ref().ok().and_then(|b| b.get("error")?.as_i64());
+        if let Some(code) = code {
+            let refusal = REFUSALS.iter().find(|(c, _)| *c == code);
             return match code {
                 ARTIST_NOT_FOUND => Ok(None),
                 RATE_LIMIT_EXCEEDED => Err(RateLimited {
@@ -178,16 +192,19 @@ impl Lastfm {
                     retry_after: None,
                 }
                 .into()),
-                _ if REFUSALS.contains(&code)
+                _ if refusal.is_some()
                     || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
                 {
                     Err(Refused {
                         source: "lastfm",
-                        reason: format!("error {code}: {message}"),
+                        reason: match refusal {
+                            Some((_, meaning)) => format!("error {code}, {meaning}"),
+                            None => format!("error {code}"),
+                        },
                     }
                     .into())
                 }
-                _ => Err(anyhow::anyhow!("last.fm error {code}: {message}")),
+                _ => Err(Described(format!("lastfm answered error {code}")).into()),
             };
         }
         super::check_status("lastfm", status)?;
@@ -199,27 +216,37 @@ impl Lastfm {
         let Some(body) = self.info_gate.run(call).await? else {
             return Ok(None);
         };
-        let Some(artist) = serde_json::from_value::<InfoResponse>(body)?.artist else {
+        let info: InfoResponse =
+            serde_json::from_value(body).map_err(|_| super::unreadable("lastfm"))?;
+        let Some(artist) = info.artist else {
             return Ok(None);
         };
+        let summary = clean_summary(&artist.bio.map(|b| b.summary).unwrap_or_default());
+        let tags = artist.tags.map(|t| t.tag).unwrap_or_default();
         Ok(Some(ArtistInfo {
-            url: artist.url.unwrap_or_default(),
-            summary: clean_summary(&artist.bio.map(|b| b.summary).unwrap_or_default()),
-            tags: artist
-                .tags
-                .map(|t| t.tag.into_iter().map(|t| t.name).collect())
+            // A URL that is cut short leads nowhere.
+            url: artist
+                .url
+                .filter(|u| u.len() <= MAX_URL_BYTES)
                 .unwrap_or_default(),
+            summary: shorten(summary, MAX_SUMMARY_CHARS),
+            tags: tags
+                .into_iter()
+                .take(MAX_TAGS)
+                .map(|t| shorten(t.name, MAX_NAME_CHARS))
+                .collect(),
         }))
     }
 
-    pub async fn similar(&self, mbid: Uuid, limit: u32) -> Result<Vec<SimilarArtist>> {
-        let limit = limit.to_string();
-        let extra = [("limit", limit.as_str())];
+    pub async fn similar(&self, mbid: Uuid, limit: usize) -> Result<Vec<SimilarArtist>> {
+        let limit_param = limit.to_string();
+        let extra = [("limit", limit_param.as_str())];
         let call = self.call("artist.getsimilar", mbid, &extra);
         let Some(body) = self.similar_gate.run(call).await? else {
             return Ok(vec![]);
         };
-        let entries = serde_json::from_value::<SimilarResponse>(body)?
+        let entries = serde_json::from_value::<SimilarResponse>(body)
+            .map_err(|_| super::unreadable("lastfm"))?
             .similarartists
             .map(|s| s.artist)
             .unwrap_or_default();
@@ -234,18 +261,20 @@ impl Lastfm {
                 };
                 Some(SimilarArtist {
                     mbid,
-                    name: e.name,
+                    name: shorten(e.name, MAX_NAME_CHARS),
                     score,
                 })
             })
+            .take(limit)
             .collect())
     }
 }
 
-/// The code and message of an error body.
-fn error_in(body: &serde_json::Value) -> Option<(i64, &str)> {
-    let code = body.get("error")?.as_i64()?;
-    Some((code, body["message"].as_str().unwrap_or("")))
+fn shorten(mut text: String, max_chars: usize) -> String {
+    if let Some((end, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(end);
+    }
+    text
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
--- Stored errors held request URLs, and their query strings held API keys.
-UPDATE jobs SET last_error = regexp_replace(last_error, '\?[^\s)]*', '', 'g')
-WHERE last_error LIKE '%://%';
+-- Old errors quote request URLs and answers from outside services, which can hold API keys.
+UPDATE jobs SET last_error = NULL WHERE last_error IS NOT NULL;
 
 -- One failing source used to fail the whole job. Run those jobs again.
 WITH failed AS (

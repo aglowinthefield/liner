@@ -13,6 +13,8 @@ cargo run -- worker  # background jobs
 cargo test
 ```
 
+Tests use the servers in `DATABASE_URL` and `REDIS_URL`. Each one creates its own database and drops it afterwards, so the user in `DATABASE_URL` must be allowed to create databases.
+
 ## Configuration
 
 | Variable | Default |
@@ -39,7 +41,7 @@ cargo test
 
 ## MusicBrainz lookups
 
-liner sends at most 8 lookups at once to the MusicBrainz server from each process, and gives each one 5 seconds, including the wait for a free slot. Identical requests that arrive together share one lookup. Answers are cached in Redis.
+liner sends at most 8 lookups at once to the MusicBrainz server from each process, and gives each one 5 seconds, including the wait for a free slot. Identical requests that arrive together share one lookup, and none waits longer than 10 seconds for it. Answers are cached in Redis.
 
 A failed lookup is never cached and never reads as "not found": the endpoint answers `500`. A batch still answers `200`, with `lookup_failed: true` on each album it could not look up, or a `null` name.
 
@@ -57,6 +59,10 @@ A source that fails does not hold up the others. The job stores what the other s
 
 If no source answers, the job runs again. After a `429` it waits without using an attempt. After other failures it retries twice more with a growing delay, then stays `failed` for an hour. If every source refuses, the job is done. Finished jobs are pruned after a week.
 
+The table `artist_schedule` holds when each artist's sources may be asked again and whether a new ranking is due. It is never pruned and does not depend on Redis. If the LLM fails or its daily cap runs out, the ranking stays due.
+
+Logs and `jobs.last_error` hold liner's own short descriptions, such as `lastfm answered HTTP 502`. They never quote a source's answer or a request URL, because both can hold an API key.
+
 Metrics, on the API's `/metrics` (queue gauges) and the worker's (counters):
 
 - `liner_queue_jobs{kind,status}` and `liner_queue_oldest_due_seconds{kind}`
@@ -70,7 +76,11 @@ On the Droplet, Grafana Alloy sends these to Grafana Cloud, and `deploy/alerts.y
 [Last.fm's API terms](https://www.last.fm/api/tos) ask for credit and cap stored data at 50 MB.
 
 - Artist, similar-artist, and graph answers have an `attribution` list. When it names Last.fm, show the name and link it to `url`.
-- Once a minute, the worker drops the oldest Last.fm data if there is more than 25 MB of it. Indexes can double that on disk. Rankings that Last.fm fed count too, so the LLM ranks those artists again on their next request.
+- Once a minute, the worker drops the oldest Last.fm data if there is more than 25 MB of it. Indexes can double that on disk. Rankings that Last.fm fed count too, so the LLM ranks those artists again when a client with an API key next asks. Long bios, names, and tag lists are cut before they are stored.
+
+## Migrations
+
+liner applies its migrations at startup, and refuses to start if the database has one it does not know. An image from before migrations 004 to 006 can't start once they have run. To go back to one, restore a dump taken before them. Don't run old and new workers side by side either: an old worker ignores the API key rule and the daily cap, and can store API keys in `jobs.last_error` again.
 
 ## Rate limits and API keys
 

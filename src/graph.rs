@@ -111,6 +111,7 @@ async fn build(
     limit: i64,
     may_rank: bool,
 ) -> anyhow::Result<Graph> {
+    let progress = similar::request(state, root, may_rank).await?;
     let mut uses_lastfm = false;
     let mut nodes: BTreeMap<Uuid, String> = BTreeMap::from([(root, root_name.clone())]);
     let mut edges: Vec<GraphEdge> = Vec::new();
@@ -152,14 +153,8 @@ async fn build(
     let status = if edges.iter().any(|e| e.from == root) {
         similar::SimilarStatus::Ready
     } else {
-        // The root has no ranked edges. Start a job, and report whether one is on the way.
         let has_candidates = !similar::load_candidates(state, root).await?.is_empty();
-        similar::request(state, root, !has_candidates, may_rank).await;
-        if has_candidates {
-            similar::SimilarStatus::Candidates
-        } else {
-            similar::status_without_candidates(state, root).await?
-        }
+        similar::unranked_status(progress, has_candidates)
     };
 
     Ok(Graph {

@@ -1,11 +1,13 @@
 use std::{sync::LazyLock, time::Duration};
 
-use anyhow::Context;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::cache::Cache;
+use crate::{
+    cache::Cache,
+    sources::{http_error, Described},
+};
 
 /// Longest a lookup may take, including the wait for one of the [`MAX_LOOKUPS`] slots.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -20,20 +22,46 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("reqwest client")
 });
 
-/// Every MusicBrainz request goes through here, so the timeout and the limit cover them all.
-/// Fails with [`NotFound`] on a 404 and with a plain error on any other error status.
+/// Looks up the entity a caller asked for. Fails with [`NotFound`] if MusicBrainz has none. For
+/// anything else use [`get_json`], or a 404 reads as if the caller's entity did not exist.
+pub async fn get_entity<T: DeserializeOwned>(
+    url: &str,
+    query: &[(&str, &str)],
+) -> anyhow::Result<T> {
+    find_json(url, query).await?.ok_or(NotFound.into())
+}
+
+/// Searches, or looks up something that a found entity refers to. A 404 is an error like any
+/// other.
 pub async fn get_json<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> anyhow::Result<T> {
+    find_json(url, query)
+        .await?
+        .ok_or_else(|| Described("musicbrainz answered HTTP 404 Not Found".into()).into())
+}
+
+/// Every MusicBrainz request goes through here, so the timeout and the limit cover them all.
+/// Returns `None` on a 404 and fails on any other error status.
+async fn find_json<T: DeserializeOwned>(
+    url: &str,
+    query: &[(&str, &str)],
+) -> anyhow::Result<Option<T>> {
+    let failed = |e| http_error("musicbrainz", &e);
     let lookup = async {
         let _slot = SLOTS.acquire().await?;
-        let resp = CLIENT.get(url).query(query).send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(NotFound.into());
+        let resp = CLIENT.get(url).query(query).send().await.map_err(failed)?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
-        Ok(resp.error_for_status()?.json().await?)
+        if !status.is_success() {
+            return Err(Described(format!("musicbrainz answered HTTP {status}")).into());
+        }
+        Ok(Some(resp.json().await.map_err(failed)?))
     };
+    let limit = LOOKUP_TIMEOUT.as_secs();
     tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
         .await
-        .with_context(|| format!("no answer within {}s: {url}", LOOKUP_TIMEOUT.as_secs()))?
+        .map_err(|_| Described(format!("no answer from musicbrainz within {limit}s")))?
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,13 +93,13 @@ async fn fetch_entity(base_url: &str, entity_type: &str, mbid: Uuid) -> anyhow::
         other => (other, &[("fmt", "json")]),
     };
     let json: serde_json::Value =
-        get_json(&format!("{base_url}/ws/2/{mb_type}/{mbid}"), query).await?;
+        get_entity(&format!("{base_url}/ws/2/{mb_type}/{mbid}"), query).await?;
 
     let name = json
         .get("title")
         .or_else(|| json.get("name"))
         .and_then(|v| v.as_str())
-        .context("MusicBrainz answered without a name")?
+        .ok_or_else(|| Described("musicbrainz answered without a name".into()))?
         .to_string();
 
     let artist_name = json

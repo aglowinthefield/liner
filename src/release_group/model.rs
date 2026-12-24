@@ -1,9 +1,9 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{cache::Cache, musicbrainz};
+use crate::{cache::Cache, musicbrainz, sources::Described};
 
 // --- Public response types ---
 
@@ -189,7 +189,7 @@ pub async fn get_release_group(
 
 async fn fetch_release_group(base_url: &str, mbid: Uuid) -> Result<ReleaseGroupDetail> {
     // Step 1: Fetch release group with artist credits, releases list, and URL rels
-    let rg: WsReleaseGroup = musicbrainz::get_json(
+    let rg: WsReleaseGroup = musicbrainz::get_entity(
         &format!("{base_url}/ws/2/release-group/{mbid}"),
         &[("inc", "artist-credits+releases+url-rels"), ("fmt", "json")],
     )
@@ -219,7 +219,7 @@ async fn fetch_release_group(base_url: &str, mbid: Uuid) -> Result<ReleaseGroupD
             let date = r.date.clone().unwrap_or_default();
             (status_rank, date)
         })
-        .ok_or_else(|| anyhow!("No releases found for release group"))?;
+        .ok_or_else(|| Described("release group has no releases".into()))?;
 
     // Step 3: Fetch the full release with recordings, labels, and URL rels
     let release: WsRelease = musicbrainz::get_json(

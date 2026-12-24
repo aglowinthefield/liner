@@ -109,7 +109,7 @@ impl Wikipedia {
             ]);
         let resp = super::send("wikidata", request).await?;
         super::check_status("wikidata", resp.status())?;
-        let entities: WbEntities = super::read_json(resp).await?;
+        let entities: WbEntities = super::read_json("wikidata", resp).await?;
 
         let Some(title) = entities
             .entities
@@ -131,7 +131,7 @@ impl Wikipedia {
             return Ok(None);
         }
         super::check_status("wikipedia", resp.status())?;
-        let page: RestSummary = super::read_json(resp).await?;
+        let page: RestSummary = super::read_json("wikipedia", resp).await?;
 
         if page.kind.as_deref() == Some("disambiguation") || page.extract.trim().is_empty() {
             return Ok(None);

@@ -1,6 +1,8 @@
 //! Last.fm, fanart.tv, Cover Art Archive, and the similar-artists pipeline against fake servers.
 //! Needs Postgres and Redis (`docker compose up -d`).
 
+mod common;
+
 use axum::{
     body::Body,
     extract::Path,
@@ -8,6 +10,7 @@ use axum::{
     routing::{get, head, post},
     Json, Router,
 };
+use common::{redis_url, Database};
 use http_body_util::BodyExt;
 use liner::{
     build_router,
@@ -21,6 +24,7 @@ use liner::{
     worker, AppState,
 };
 use serde_json::{json, Value};
+use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -133,15 +137,10 @@ async fn fake_caa() -> String {
     .await
 }
 
-async fn state(llm_url: Option<&str>) -> AppState {
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
-    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
+async fn state(pool: &PgPool, llm_url: Option<&str>) -> AppState {
     AppState {
-        pool,
-        cache: Cache::connect(&redis_url).await.unwrap(),
+        pool: pool.clone(),
+        cache: Cache::connect(&redis_url()).await.unwrap(),
         mb_api_url: fake_mb().await,
         wiki: Wikipedia::new("http://127.0.0.1:1", "http://127.0.0.1:1"),
         lastfm: Some(Lastfm::new(&fake_lastfm().await, "test-key")),
@@ -178,7 +177,8 @@ async fn drain(state: &AppState) {
 
 #[tokio::test]
 async fn artist_gets_lastfm_bio_tags_and_fanart_images() {
-    let state = state(None).await;
+    let db = Database::new().await;
+    let state = state(&db.pool, None).await;
     let app = build_router(state.clone());
     let id = Uuid::new_v4();
     let (status, _) = get_json(&app, &format!("/v1/artist/{id}")).await;
@@ -205,7 +205,8 @@ async fn artist_gets_lastfm_bio_tags_and_fanart_images() {
 
 #[tokio::test]
 async fn cover_art_is_found_or_absent() {
-    let state = state(None).await;
+    let db = Database::new().await;
+    let state = state(&db.pool, None).await;
     let found = Uuid::parse_str("aaaa0000-0000-4000-8000-000000000000").unwrap();
     let cover = state.cover_art.front(&state.cache, found).await.unwrap();
     assert_eq!(
@@ -222,16 +223,11 @@ async fn cover_art_is_found_or_absent() {
         .is_none());
 }
 
-/// One test, because jobs are shared through the database and a worker in one scenario
-/// would pick up jobs queued by another.
 #[tokio::test]
 async fn similar_artists_pipeline() {
     // Without an LLM the artist is served as merged candidates.
-    let plain = state(None).await;
-    sqlx::query("DELETE FROM jobs")
-        .execute(&plain.pool)
-        .await
-        .unwrap();
+    let db = Database::new().await;
+    let plain = state(&db.pool, None).await;
     let app = build_router(plain.clone());
     let root = Uuid::new_v4();
 
@@ -260,14 +256,12 @@ async fn similar_artists_pipeline() {
     assert_eq!(body["attribution"], credit);
 
     // With an LLM the same artist gets ranked edges.
-    let ranked = state(Some(&fake_llm().await)).await;
+    let ranked = state(&db.pool, Some(&fake_llm().await)).await;
     let app = build_router(ranked.clone());
     let (status, body) = get_json(&app, &format!("/v1/artist/{root}/similar")).await;
     assert_eq!((status, body["status"].as_str()), (200, Some("candidates")));
-    // Only a caller with an API key gets a ranking (see tests/llm_access.rs), so queue it directly.
-    sqlx::query("INSERT INTO jobs (kind, mbid, rank_requested) VALUES ('similar', $1, true)")
-        .bind(root)
-        .execute(&ranked.pool)
+    // Only a caller with an API key gets a ranking (see tests/llm_access.rs), so ask for it directly.
+    liner::similar::model::request(&ranked, root, true)
         .await
         .unwrap();
     drain(&ranked).await;

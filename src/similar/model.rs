@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::Result;
 use serde::Serialize;
@@ -8,13 +8,14 @@ use uuid::Uuid;
 
 use super::rerank;
 use crate::{
-    jobs,
+    jobs::{self, Progress},
     sources::{self, Attribution, MissingSources},
     AppState,
 };
 
-const CANDIDATES_MAX_AGE_DAYS: i32 = 7;
-const REQUEST_RETRY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const CANDIDATES_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// When to ask again after every source answered that it knows no similar artists.
+const NO_CANDIDATES_RETRY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -134,142 +135,111 @@ pub async fn lookup(
     limit: usize,
     may_rank: bool,
 ) -> Result<(SimilarStatus, Vec<SimilarArtist>)> {
-    let latest = jobs::latest(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
-    if latest.as_ref().is_some_and(|l| l.retry_due) {
-        enqueue(&state.pool, mbid, may_rank && state.llm.is_some()).await?;
-    }
+    // Before the data is read, so a job that finishes in between can't make an answer without
+    // its results look final.
+    let progress = request(state, mbid, may_rank).await?;
     let edges = load_edges(state, mbid, limit as i64).await?;
     if !edges.is_empty() {
         return Ok((SimilarStatus::Ready, edges));
     }
-
-    let candidates = load_candidates(state, mbid).await?;
-    request(state, mbid, candidates.is_empty(), may_rank).await;
-    if !candidates.is_empty() {
-        let similar = candidates
-            .into_iter()
-            .take(limit)
-            .map(|c| SimilarArtist {
-                mbid: c.mbid,
-                name: c.name,
-                score: c.score,
-                kind: None,
-                reason: None,
-                sources: c.sources,
-            })
-            .collect();
-        return Ok((SimilarStatus::Candidates, similar));
-    }
-
-    Ok((status_without_candidates(state, mbid).await?, vec![]))
+    let similar: Vec<SimilarArtist> = load_candidates(state, mbid)
+        .await?
+        .into_iter()
+        .take(limit)
+        .map(|c| SimilarArtist {
+            mbid: c.mbid,
+            name: c.name,
+            score: c.score,
+            kind: None,
+            reason: None,
+            sources: c.sources,
+        })
+        .collect();
+    Ok((unranked_status(progress, !similar.is_empty()), similar))
 }
 
-/// `Candidates` if a job already finished, because then there are none to find. A job that
-/// asks a failed source again does not turn that back into `Pending`.
-pub async fn status_without_candidates(state: &AppState, mbid: Uuid) -> Result<SimilarStatus> {
-    let latest = jobs::latest(&state.pool, jobs::KIND_SIMILAR, mbid).await?;
-    Ok(
-        if latest.is_some_and(|l| l.status == "failed" || l.done_age_secs.is_some()) {
-            SimilarStatus::Candidates
-        } else {
-            SimilarStatus::Pending
-        },
-    )
-}
-
-/// Queues a similar-artists job for an artist without ranked edges, at most once an hour, if it
-/// has no candidates yet or if the LLM may rank them.
-pub async fn request(state: &AppState, mbid: Uuid, no_candidates: bool, may_rank: bool) {
-    let rank = may_rank && state.llm.is_some();
-    if !no_candidates && !rank {
-        return;
-    }
-    let wants = if rank { "ranked" } else { "requested" };
-    let key = format!("liner:similar:{wants}:{mbid}");
-    if state.cache.is_marked(&key).await {
-        return;
-    }
-    match enqueue(&state.pool, mbid, rank).await {
-        // A running job may already have checked for a rank request, so let the next caller ask
-        // again.
-        Ok(started) if rank && started => {}
-        Ok(_) => state.cache.mark(&key, REQUEST_RETRY).await,
-        Err(e) => tracing::warn!("queueing similar job for {mbid} failed: {e}"),
+/// The status of an artist without ranked edges. Without candidates it is `Pending` only until
+/// the first job finishes. After that there are none to find, even while a job asks again.
+pub fn unranked_status(progress: Progress, has_candidates: bool) -> SimilarStatus {
+    if !has_candidates && progress.is_first_job() {
+        SimilarStatus::Pending
+    } else {
+        SimilarStatus::Candidates
     }
 }
 
-/// Queues a job, or adds the rank request to the one already queued. Returns true if that job
-/// has already started.
-async fn enqueue(pool: &PgPool, mbid: Uuid, rank: bool) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "INSERT INTO jobs (kind, mbid, rank_requested) VALUES ($1, $2, $3)
-         ON CONFLICT (kind, mbid) WHERE status IN ('pending', 'running')
-         DO UPDATE SET rank_requested = jobs.rank_requested OR EXCLUDED.rank_requested
-         RETURNING status = 'running'",
-    )
-    .bind(jobs::KIND_SIMILAR)
-    .bind(mbid)
-    .bind(rank)
-    .fetch_one(pool)
-    .await?)
+/// Queues a similar-artists job if one is due. Both `/similar` and `/graph` ask through here.
+pub async fn request(state: &AppState, mbid: Uuid, may_rank: bool) -> Result<Progress> {
+    let may_rank = may_rank && state.llm.is_some();
+    jobs::request(&state.pool, jobs::KIND_SIMILAR, mbid, may_rank).await
 }
 
-/// Whether a caller with an API key asked for the job that is running now.
+/// Whether a caller with an API key asked for the artist and there is something new to rank.
 async fn rank_requested(pool: &PgPool, mbid: Uuid) -> Result<bool> {
-    let found: Option<bool> = sqlx::query_scalar(
-        "SELECT rank_requested FROM jobs WHERE kind = $1 AND mbid = $2 AND status = 'running'",
+    let requested: Option<bool> = sqlx::query_scalar(
+        "SELECT rank_requested AND coalesce(rank_at <= now(), false)
+         FROM artist_schedule WHERE kind = $1 AND mbid = $2",
     )
     .bind(jobs::KIND_SIMILAR)
     .bind(mbid)
     .fetch_optional(pool)
     .await?;
-    Ok(found.unwrap_or(false))
+    Ok(requested.unwrap_or(false))
 }
 
-/// Collects candidates from the sources whose stored ones are old or missing, then has the LLM
-/// rank them if a caller with an API key asked for this job.
+/// Collects candidates if the sources are due, then has the LLM rank them if a caller with an
+/// API key asked for the artist and the candidates changed since the last ranking.
 pub async fn run_job(state: &AppState, mbid: Uuid) -> Result<Option<MissingSources>> {
-    let collected = collect_candidates(state, mbid).await?;
+    let missing = if jobs::sources_due(&state.pool, jobs::KIND_SIMILAR, mbid).await? {
+        collect_candidates(state, mbid).await?
+    } else {
+        None
+    };
 
     let Some(llm) = &state.llm else {
-        return Ok(collected.missing);
+        return Ok(missing);
     };
     if !rank_requested(&state.pool, mbid).await? {
-        return Ok(collected.missing);
+        return Ok(missing);
     }
     let candidates = load_candidates(state, mbid).await?;
     if candidates.is_empty() {
-        return Ok(collected.missing);
+        rank_later(&state.pool, mbid, "NULL").await?;
+    } else if llm.take_daily_slot(&state.pool).await? {
+        rerank::rerank(state, llm, mbid, candidates).await?;
+    } else {
+        tracing::info!("llm daily cap reached, leaving {mbid} until tomorrow");
+        rank_later(&state.pool, mbid, NEXT_UTC_DAY).await?;
     }
-    // Asking a failed source again must not pay for the same ranking twice.
-    let ranked = !load_edges(state, mbid, 1).await?.is_empty();
-    if ranked && !collected.gained_source {
-        return Ok(collected.missing);
-    }
-    if !llm.take_daily_slot(&state.pool).await {
-        tracing::info!("llm daily cap reached, leaving {mbid} as candidates");
-        return Ok(collected.missing);
-    }
-    rerank::rerank(state, llm, mbid, candidates).await?;
-    Ok(collected.missing)
+    Ok(missing)
+}
+
+const NEXT_UTC_DAY: &str =
+    "(date_trunc('day', now() AT TIME ZONE 'utc') + interval '1 day') AT TIME ZONE 'utc'";
+
+/// Moves the artist's next ranking to the time that the SQL expression `rank_at` gives.
+async fn rank_later(pool: &PgPool, mbid: Uuid, rank_at: &'static str) -> Result<()> {
+    let update =
+        format!("UPDATE artist_schedule SET rank_at = {rank_at} WHERE kind = $1 AND mbid = $2");
+    sqlx::query(&update)
+        .bind(jobs::KIND_SIMILAR)
+        .bind(mbid)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// A similar artist as one source reported it: MBID, name, raw score.
 type Found = (Uuid, String, f64);
 
-struct Collected {
-    missing: Option<MissingSources>,
-    /// A source that had no candidates stored for the artist now has some.
-    gained_source: bool,
-}
-
-async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Collected> {
+/// Asks the sources whose stored candidates are old or missing, and stores what they return.
+async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Option<MissingSources>> {
     let stored: HashMap<String, bool> = sqlx::query_as::<_, (String, bool)>(
-        "SELECT source, bool_or(fetched_at > now() - make_interval(days => $2))
+        "SELECT source, bool_or(fetched_at > now() - make_interval(secs => $2))
          FROM similar_candidates WHERE from_mbid = $1 GROUP BY source",
     )
     .bind(mbid)
-    .bind(CANDIDATES_MAX_AGE_DAYS)
+    .bind(CANDIDATES_MAX_AGE.as_secs_f64())
     .fetch_all(&state.pool)
     .await?
     .into_iter()
@@ -304,15 +274,29 @@ async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Collected> {
     let mut failures = Vec::new();
     for (source, result) in [("listenbrainz", listenbrainz), ("lastfm", lastfm)] {
         match result {
-            Some(Ok(found)) => sets.push((source, found)),
+            Some(Ok(mut found)) => {
+                found.retain(|(to, _, _)| *to != mbid);
+                sets.push((source, found));
+            }
             Some(Err(e)) => failures.push((source, e)),
             None => {}
         }
     }
-    let gained_source = sets
+    let answered = !sets.is_empty() || stored.values().any(|fresh| *fresh);
+    let missing = sources::settle(answered, failures)?;
+    // Only a source that had no candidates before makes a new ranking worth paying for.
+    let new_candidates = sets
         .iter()
         .any(|(source, found)| !found.is_empty() && !stored.contains_key(*source));
-    let answered = !sets.is_empty() || stored.values().any(|fresh| *fresh);
+    let has_candidates = sets.iter().any(|(_, found)| !found.is_empty())
+        || stored
+            .keys()
+            .any(|source| sets.iter().all(|(asked, _)| asked != source));
+    let next_in = match &missing {
+        Some(m) => m.retry_in,
+        None if has_candidates => CANDIDATES_MAX_AGE,
+        None => NO_CANDIDATES_RETRY,
+    };
 
     let mut tx = state.pool.begin().await?;
     for (source, found) in sets {
@@ -321,7 +305,7 @@ async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Collected> {
             .bind(source)
             .execute(&mut *tx)
             .await?;
-        for (to, name, score) in found.into_iter().filter(|(to, _, _)| *to != mbid) {
+        for (to, name, score) in found {
             sqlx::query(
                 "INSERT INTO similar_candidates (from_mbid, to_mbid, source, raw_score, to_name)
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
@@ -335,11 +319,9 @@ async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Collected> {
             .await?;
         }
     }
+    jobs::sources_asked(&mut tx, jobs::KIND_SIMILAR, mbid, next_in, new_candidates).await?;
     tx.commit().await?;
-    Ok(Collected {
-        missing: sources::settle(answered, failures)?,
-        gained_source,
-    })
+    Ok(missing)
 }
 
 #[cfg(test)]

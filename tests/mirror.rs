@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod common;
+
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -17,6 +19,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use common::{redis_url, RedisProxy};
 use futures::future::join_all;
 use http_body_util::BodyExt;
 use liner::{build_router, cache::Cache, AppState};
@@ -33,6 +36,8 @@ struct Mirror {
     most_running: AtomicUsize,
     /// Answer 503 with MusicBrainz's JSON error body.
     failing: AtomicBool,
+    /// Answer 404.
+    missing: AtomicBool,
     /// Never answer.
     hanging: AtomicBool,
 }
@@ -48,6 +53,9 @@ impl Mirror {
         if self.hanging.load(SeqCst) {
             std::future::pending::<()>().await;
         }
+        if self.missing.load(SeqCst) {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "Not Found"}))).into_response();
+        }
         if self.failing.load(SeqCst) {
             let error = json!({"error": "The MusicBrainz web server is currently busy."});
             return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
@@ -58,6 +66,10 @@ impl Mirror {
 
 /// A router in front of a fake mirror whose every album search finds "Album" by "Band".
 async fn liner() -> (Router, Arc<Mirror>) {
+    liner_with_redis(&redis_url()).await
+}
+
+async fn liner_with_redis(redis_url: &str) -> (Router, Arc<Mirror>) {
     let mirror = Arc::new(Mirror::default());
     let fake = Router::new()
         .route(
@@ -82,15 +94,20 @@ async fn liner() -> (Router, Arc<Mirror>) {
                 },
             ),
         )
+        .route(
+            "/ws/2/release-group/{id}",
+            get(|Path(id): Path<Uuid>| async move {
+                Json(json!({"id": id, "title": "Album", "releases": [{"id": ARTIST}]}))
+            }),
+        )
         .with_state(mirror.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mb_api_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
 
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
     let router = build_router(AppState {
-        pool: sqlx::PgPool::connect_lazy("postgres://liner:liner@localhost:5433/liner").unwrap(),
-        cache: Cache::connect(&redis_url).await.unwrap(),
+        pool: sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/unused").unwrap(),
+        cache: Cache::connect(redis_url).await.unwrap(),
         mb_api_url,
         wiki: Default::default(),
         lastfm: None,
@@ -211,4 +228,67 @@ async fn names_are_cached_and_failures_are_not() {
     let unknown = json!({"entities": [{"entity_type": "label", "mbid": Uuid::nil()}]});
     let (_, body) = post(&app, "/v1/entities/names", unknown).await;
     assert_eq!(body["entities"][0]["name"], Value::Null);
+}
+
+#[tokio::test]
+async fn searches_that_join_to_the_same_text_stay_apart() {
+    let (app, mirror) = liner().await;
+    let band = new_band();
+    for query in ["{band}:b&album=c", "{band}&album=b:c"] {
+        let uri = format!("/v1/match?artist={}", query.replace("{band}", &band));
+        send(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
+    }
+    assert_eq!(mirror.lookups.load(SeqCst), 2);
+}
+
+/// A 404 means "no such thing" only for the thing the caller asked for.
+#[tokio::test]
+async fn a_404_from_another_lookup_is_an_upstream_error() {
+    let (app, mirror) = liner().await;
+    mirror.missing.store(true, SeqCst);
+    let (status, body) = match_album(&app, &new_band()).await;
+    assert_eq!(status, 500, "{body}");
+
+    // The mirror has the release group, but not the release in it.
+    let uri = format!("/v1/release-group/{}", Uuid::new_v4());
+    let (status, body) = send(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, 500, "{body}");
+}
+
+#[tokio::test]
+async fn a_waiter_gives_up_even_if_others_keep_restarting_the_lookup() {
+    let (app, mirror) = liner().await;
+    mirror.hanging.store(true, SeqCst);
+    let band = new_band();
+    let mut callers = Vec::new();
+    for _ in 0..3 {
+        let (app, band) = (app.clone(), band.clone());
+        callers.push(tokio::spawn(async move {
+            let started = Instant::now();
+            (match_album(&app, &band).await.0, started.elapsed())
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let survivor = callers.pop().unwrap();
+    // Each caller leaves shortly before its lookup would time out, and the next one starts over.
+    for caller in callers {
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        caller.abort();
+    }
+    let (status, waited) = survivor.await.unwrap();
+    assert_eq!(status, 500);
+    assert!(waited < Duration::from_secs(12), "waited {waited:?}");
+    assert!(mirror.lookups.load(SeqCst) > 1, "nobody took over");
+}
+
+#[tokio::test]
+async fn requests_stay_quick_while_redis_is_down() {
+    let redis = RedisProxy::start().await;
+    let (app, _) = liner_with_redis(&redis.url).await;
+    redis.stop().await;
+    for _ in 0..5 {
+        let started = Instant::now();
+        assert_eq!(match_album(&app, &new_band()).await.0, 200);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }

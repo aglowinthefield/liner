@@ -189,7 +189,7 @@ async fn artist_by_name(base_url: &str, cache: &Cache, artist_name: &str) -> Res
     if wanted.is_empty() {
         return Ok(None);
     }
-    let key = format!("liner:match:artist:v1:{wanted}");
+    let key = format!("liner:match:artist:v2:{wanted}");
     let hits: Vec<(Uuid, String, u8)> = cache
         .get_or_fetch(&key, || async {
             let query = format!("artist:\"{}\"", clean_title(artist_name).replace('"', ""));
@@ -232,11 +232,12 @@ pub async fn match_album(
     artist_name: &str,
     album_name: &str,
 ) -> Result<AlbumMatch> {
-    let cache_key = format!(
-        "liner:match:v3:{}:{}",
+    // As JSON, because names can hold any separator.
+    let searched = serde_json::to_string(&(
         artist_name.to_lowercase().trim(),
-        album_name.to_lowercase().trim()
-    );
+        album_name.to_lowercase().trim(),
+    ))?;
+    let cache_key = format!("liner:match:v4:{searched}");
 
     let candidates = cache
         .get_or_fetch(&cache_key, || {

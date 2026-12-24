@@ -1,8 +1,10 @@
 //! What happens to an artist when an outside source refuses, fails, or is turned off.
 //! Needs Postgres and Redis (`docker compose up -d`).
 
+mod common;
+
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -14,17 +16,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use common::{redis_url, Database, RedisProxy};
 use http_body_util::BodyExt;
 use liner::{
     build_router,
     cache::Cache,
+    jobs,
     llm::Llm,
     ratelimit::RateLimitConfig,
     sources::{fanart::Fanart, lastfm::Lastfm, listenbrainz::ListenBrainz, wikipedia::Wikipedia},
     worker, AppState,
 };
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, MutexGuard};
+use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -34,18 +38,6 @@ const FANART_KEY: &str = "fanart-secret";
 const LLM_KEY: &str = "llm-secret";
 /// Nothing listens here, so every request fails.
 const DOWN: &str = "http://127.0.0.1:1";
-
-/// The tests share the jobs table, and a worker in one would run the jobs of another.
-static JOBS: Mutex<()> = Mutex::const_new(());
-
-async fn empty_queue(state: &AppState) -> MutexGuard<'static, ()> {
-    let guard = JOBS.lock().await;
-    sqlx::query("DELETE FROM jobs")
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    guard
-}
 
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -129,16 +121,11 @@ async fn working_lastfm() -> String {
 }
 
 /// A state whose only working source is Wikipedia.
-async fn state() -> AppState {
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
-    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
+async fn state(pool: &PgPool) -> AppState {
     let wiki = fake_wiki().await;
     AppState {
-        pool,
-        cache: Cache::connect(&redis_url).await.unwrap(),
+        pool: pool.clone(),
+        cache: Cache::connect(&redis_url()).await.unwrap(),
         mb_api_url: fake_mb().await,
         wiki: Wikipedia::new(&wiki, &wiki),
         lastfm: None,
@@ -209,7 +196,7 @@ async fn count_jobs(state: &AppState, id: Uuid) -> i64 {
 
 /// Moves the time at which the artist's failed sources may be asked again into the past.
 async fn make_retry_due(state: &AppState, id: Uuid) {
-    sqlx::query("UPDATE jobs SET run_after = now() - interval '1 second' WHERE mbid = $1")
+    sqlx::query("UPDATE artist_schedule SET next_at = now() - interval '1 second' WHERE mbid = $1")
         .bind(id)
         .execute(&state.pool)
         .await
@@ -219,9 +206,9 @@ async fn make_retry_due(state: &AppState, id: Uuid) {
 #[tokio::test]
 async fn a_lastfm_refusal_leaves_the_artist_complete_and_is_retried_later() {
     let (lastfm, hits) = always(pro_required).await;
-    let mut state = state().await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
     state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
-    let _guard = empty_queue(&state).await;
 
     let (id, body) = enrich_new_artist(&state).await;
     let uri = format!("/v1/artist/{id}");
@@ -229,7 +216,7 @@ async fn a_lastfm_refusal_leaves_the_artist_complete_and_is_retried_later() {
     assert_eq!(body["bio"]["source"], "wikipedia");
     assert_eq!(body["attribution"], json!([]));
     let error = last_error(&state, id).await.unwrap();
-    assert!(error.contains("Pro Required"), "{error}");
+    assert!(error.contains("error 33"), "{error}");
 
     // A refusal holds for every artist, so the next one does not ask Last.fm again.
     let (_, body) = enrich_new_artist(&state).await;
@@ -269,10 +256,10 @@ async fn a_lastfm_refusal_leaves_the_artist_complete_and_is_retried_later() {
 async fn an_artist_completes_when_its_only_source_refuses() {
     let (lastfm, _) = always(pro_required).await;
     let (wiki, _) = always(|| StatusCode::FORBIDDEN.into_response()).await;
-    let mut state = state().await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
     state.wiki = Wikipedia::new(&wiki, &wiki);
     state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
-    let _guard = empty_queue(&state).await;
     let (_, body) = enrich_new_artist(&state).await;
     assert_eq!(body["enrichment"], "complete");
 }
@@ -287,9 +274,9 @@ async fn a_lastfm_rate_limit_does_not_hold_up_other_sources() {
             .into_response()
     })
     .await;
-    let mut state = state().await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
     state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
-    let _guard = empty_queue(&state).await;
     for _ in 0..2 {
         let (_, body) = enrich_new_artist(&state).await;
         assert_eq!(body["enrichment"], "complete");
@@ -300,8 +287,8 @@ async fn a_lastfm_rate_limit_does_not_hold_up_other_sources() {
 
 #[tokio::test]
 async fn an_artist_completes_with_lastfm_turned_off() {
-    let state = state().await;
-    let _guard = empty_queue(&state).await;
+    let db = Database::new().await;
+    let state = state(&db.pool).await;
     let (id, body) = enrich_new_artist(&state).await;
     assert_eq!(body["enrichment"], "complete");
     assert_eq!(body["bio"]["source"], "wikipedia");
@@ -318,9 +305,27 @@ async fn stored_errors_hold_no_keys_or_query_strings() {
             .into_response()
     })
     .await;
-    let mut state = state().await;
-    let _guard = empty_queue(&state).await;
-    for url in [&refuses, &breaks, &not_json, &echoes_key, DOWN] {
+    let db = Database::new().await;
+    // Last.fm's answer to a good request, with a string where an object belongs.
+    let (wrong_type, _) = always(|| {
+        Json(json!({"artist": LASTFM_KEY, "similarartists": LASTFM_KEY})).into_response()
+    })
+    .await;
+    let (echoes_request, _) = always(|| {
+        Json(json!({"error": 8, "message": "failed: /2.0/?method=artist.getinfo&mbid=123"}))
+            .into_response()
+    })
+    .await;
+    let mut state = state(&db.pool).await;
+    for url in [
+        &refuses,
+        &breaks,
+        &not_json,
+        &echoes_key,
+        &wrong_type,
+        &echoes_request,
+        DOWN,
+    ] {
         state.lastfm = Some(Lastfm::new(url, LASTFM_KEY));
         state.fanart = Some(Fanart::new(url, FANART_KEY));
         // With Wikipedia down as well, the job takes the path for jobs that failed outright.
@@ -354,7 +359,7 @@ async fn stored_errors_hold_no_keys_or_query_strings() {
         assert!(worker::run_one(&state).await.unwrap());
         let error = last_error(&state, id).await.unwrap();
         assert!(
-            error.contains("llm returned") && !error.contains("secret"),
+            error.contains("llm answered") && !error.contains("secret"),
             "{error}"
         );
         sqlx::query("DELETE FROM jobs")
@@ -366,7 +371,7 @@ async fn stored_errors_hold_no_keys_or_query_strings() {
     // MusicBrainz has no key, but its URLs have query strings.
     state.mb_api_url = breaks;
     let id = Uuid::new_v4();
-    liner::jobs::enqueue(&state.pool, "enrich", id)
+    jobs::request(&state.pool, "enrich", id, false)
         .await
         .unwrap();
     assert!(worker::run_one(&state).await.unwrap());
@@ -394,11 +399,11 @@ async fn similar_artists_are_ranked_without_lastfm_and_again_once_it_answers() {
         }),
     ))
     .await;
-    let mut state = state().await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
     state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
     state.listenbrainz = ListenBrainz::new(&lb);
     state.llm = Some(Llm::new(&llm, LLM_KEY, "test-model", 1_000_000));
-    let _guard = empty_queue(&state).await;
 
     let id = Uuid::new_v4();
     let uri = format!("/v1/artist/{id}/similar");
@@ -433,10 +438,10 @@ async fn similar_artists_are_ranked_without_lastfm_and_again_once_it_answers() {
 async fn an_artist_without_similar_artists_stays_finished_during_a_retry() {
     let (lastfm, _) = always(pro_required).await;
     let (lb, _) = always(|| Json(json!([])).into_response()).await;
-    let mut state = state().await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
     state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
     state.listenbrainz = ListenBrainz::new(&lb);
-    let _guard = empty_queue(&state).await;
 
     let id = Uuid::new_v4();
     let uri = format!("/v1/artist/{id}/similar");
@@ -446,4 +451,234 @@ async fn an_artist_without_similar_artists_stays_finished_during_a_retry() {
     make_retry_due(&state, id).await;
     assert_eq!(get_json(&state, &uri).await.0, 200);
     assert_eq!(count_jobs(&state, id).await, 2);
+}
+
+/// ListenBrainz and an LLM that rank one artist, and Last.fm refusing until `lastfm` is replaced.
+struct Ranking {
+    state: AppState,
+    llm_calls: Arc<AtomicUsize>,
+    llm_fails: Arc<AtomicBool>,
+}
+
+impl Ranking {
+    async fn new(pool: &PgPool, daily_cap: u32) -> Self {
+        let (lastfm, _) = always(pro_required).await;
+        let (lb, _) = always(band_b).await;
+        let llm_fails = Arc::new(AtomicBool::new(false));
+        let fails = llm_fails.clone();
+        let (llm, llm_calls) = always(move || {
+            if fails.load(Ordering::SeqCst) {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            let picks = json!({"similar": [{"mbid": B, "score": 0.9, "kind": "sound", "reason": "Same city."}]});
+            Json(json!({"choices": [{"message": {"content": picks.to_string()}}]})).into_response()
+        })
+        .await;
+        let mut state = state(pool).await;
+        state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
+        state.listenbrainz = ListenBrainz::new(&lb);
+        state.llm = Some(Llm::new(&llm, LLM_KEY, "test-model", daily_cap));
+        Self {
+            state,
+            llm_calls,
+            llm_fails,
+        }
+    }
+
+    /// Asks with an API key and runs the job that queues. Returns the next answer.
+    async fn rank(&self, id: Uuid) -> Value {
+        let uri = format!("/v1/artist/{id}/similar");
+        get_json_with_key(&self.state, &uri).await;
+        assert!(worker::run_one(&self.state).await.unwrap());
+        get_json(&self.state, &uri).await.1
+    }
+
+    fn llm_calls(&self) -> usize {
+        self.llm_calls.load(Ordering::SeqCst)
+    }
+}
+
+fn band_b() -> Response {
+    Json(json!([{"artist_mbid": B, "name": "Band B", "score": 100}])).into_response()
+}
+
+#[tokio::test]
+async fn a_recovered_source_is_ranked_after_the_llm_failed() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    let id = Uuid::new_v4();
+    assert_eq!(liner.rank(id).await["status"], "ready");
+
+    liner.state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    make_retry_due(&liner.state, id).await;
+    liner.llm_fails.store(true, Ordering::SeqCst);
+    let body = liner.rank(id).await;
+    assert_eq!(body["similar"][0]["sources"], json!(["listenbrainz"]));
+
+    liner.llm_fails.store(false, Ordering::SeqCst);
+    sqlx::query("UPDATE jobs SET run_after = now()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let body = liner.rank(id).await;
+    assert_eq!(
+        body["similar"][0]["sources"],
+        json!(["lastfm", "listenbrainz"])
+    );
+}
+
+#[tokio::test]
+async fn a_recovered_source_is_ranked_the_day_after_the_cap_ran_out() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1).await;
+    let id = Uuid::new_v4();
+    assert_eq!(liner.rank(id).await["status"], "ready");
+
+    liner.state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    make_retry_due(&liner.state, id).await;
+    let body = liner.rank(id).await;
+    assert_eq!(body["similar"][0]["sources"], json!(["listenbrainz"]));
+
+    // Asking again today queues nothing.
+    let uri = format!("/v1/artist/{id}/similar");
+    get_json_with_key(&liner.state, &uri).await;
+    assert!(!worker::run_one(&liner.state).await.unwrap());
+
+    for next_day in [
+        "UPDATE llm_daily_usage SET day = day - 1",
+        "UPDATE artist_schedule SET rank_at = rank_at - interval '1 day'",
+    ] {
+        sqlx::query(next_day).execute(&db.pool).await.unwrap();
+    }
+    let body = liner.rank(id).await;
+    assert_eq!(
+        body["similar"][0]["sources"],
+        json!(["lastfm", "listenbrainz"])
+    );
+    assert_eq!(liner.llm_calls(), 2);
+}
+
+#[tokio::test]
+async fn a_source_that_returns_only_the_artist_itself_pays_for_no_ranking() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    let id = Uuid::new_v4();
+    liner.rank(id).await;
+    assert_eq!(liner.llm_calls(), 1);
+
+    let (itself, _) = always(move || {
+        Json(json!({"similarartists": {"artist": [{"name": "Fake Band", "mbid": id, "match": "1"}]}}))
+            .into_response()
+    })
+    .await;
+    liner.state.lastfm = Some(Lastfm::new(&itself, LASTFM_KEY));
+    liner.state.listenbrainz = ListenBrainz::new(DOWN);
+    sqlx::query("UPDATE similar_candidates SET fetched_at = now() - interval '8 days'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        make_retry_due(&liner.state, id).await;
+        liner.rank(id).await;
+    }
+    assert_eq!(liner.llm_calls(), 1);
+}
+
+#[tokio::test]
+async fn no_endpoint_asks_a_refusing_source_early_even_without_redis() {
+    let db = Database::new().await;
+    let redis = RedisProxy::start().await;
+    let (lastfm, _) = always(pro_required).await;
+    let (lb, _) = always(|| Json(json!([])).into_response()).await;
+    let mut state = state(&db.pool).await;
+    state.cache = Cache::connect(&redis.url).await.unwrap();
+    state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
+    state.listenbrainz = ListenBrainz::new(&lb);
+
+    let id = Uuid::new_v4();
+    let uris = [
+        format!("/v1/artist/{id}"),
+        format!("/v1/artist/{id}/similar"),
+        format!("/v1/graph/{id}"),
+    ];
+    for uri in &uris {
+        get_json(&state, uri).await;
+    }
+    while worker::run_one(&state).await.unwrap() {}
+    assert_eq!(count_jobs(&state, id).await, 2, "one of each kind");
+
+    redis.stop().await;
+    for uri in uris.iter().chain(&uris) {
+        assert_eq!(get_json(&state, uri).await.0, 200);
+    }
+    assert_eq!(count_jobs(&state, id).await, 2);
+}
+
+#[tokio::test]
+async fn a_missing_source_is_retried_after_its_job_was_pruned() {
+    let db = Database::new().await;
+    let liner = Ranking::new(&db.pool, 1000).await;
+    let id = Uuid::new_v4();
+    liner.rank(id).await;
+    sqlx::query("UPDATE jobs SET updated_at = now() - interval '8 days'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs::prune(&db.pool, 7).await.unwrap(), 1);
+
+    let graph = format!("/v1/graph/{id}");
+    assert_eq!(get_json(&liner.state, &graph).await.1["status"], "ready");
+    assert_eq!(count_jobs(&liner.state, id).await, 0);
+    make_retry_due(&liner.state, id).await;
+    assert_eq!(get_json(&liner.state, &graph).await.1["status"], "ready");
+    assert_eq!(count_jobs(&liner.state, id).await, 1);
+}
+
+#[tokio::test]
+async fn an_oversized_lastfm_answer_is_cut_before_it_is_stored() {
+    let (lastfm, _) = always(|| {
+        let long = "x".repeat(1_000_000);
+        let tags: Vec<Value> = (0..100)
+            .map(|i| json!({"name": format!("{i}{long}")}))
+            .collect();
+        Json(
+            json!({"artist": {"url": format!("https://www.last.fm/{long}"),
+            "bio": {"summary": long}, "tags": {"tag": tags}}}),
+        )
+        .into_response()
+    })
+    .await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
+    enrich_new_artist(&state).await;
+    let (bios, tags): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT sum(octet_length(b::text)) FROM artist_bios b WHERE source = 'lastfm'),
+                (SELECT sum(octet_length(t::text)) FROM artist_tags t)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!((1000..5000).contains(&bios), "{bios} bytes of bios");
+    assert!((1000..5000).contains(&tags), "{tags} bytes of tags");
+}
+
+#[tokio::test]
+async fn tags_without_a_bio_are_not_fetched_again_with_another_source() {
+    let (lastfm, hits) = always(|| {
+        Json(json!({"artist": {"bio": {"summary": ""}, "tags": {"tag": [{"name": "grunge"}]}}}))
+            .into_response()
+    })
+    .await;
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    state.wiki = Wikipedia::new(DOWN, DOWN);
+    state.lastfm = Some(Lastfm::new(&lastfm, LASTFM_KEY));
+    let (id, body) = enrich_new_artist(&state).await;
+    assert_eq!(body["tags"], json!(["grunge"]));
+
+    make_retry_due(&state, id).await;
+    get_json(&state, &format!("/v1/artist/{id}")).await;
+    assert!(worker::run_one(&state).await.unwrap());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

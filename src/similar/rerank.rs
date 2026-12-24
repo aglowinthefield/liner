@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::model::Merged;
-use crate::{artist::model::get_artist, llm::Llm, AppState};
+use crate::{artist::model::get_artist, jobs, llm::Llm, sources::Described, AppState};
 
 pub const PROMPT_VERSION: i32 = 1;
 const CANDIDATES_SENT: usize = 40;
@@ -189,7 +189,7 @@ pub async fn rerank(
         .await?;
     let edges = validate(&reply, &candidates);
     if edges.is_empty() {
-        anyhow::bail!("llm returned no usable picks");
+        return Err(Described("llm returned no usable picks".into()).into());
     }
 
     let mut tx = state.pool.begin().await?;
@@ -214,6 +214,14 @@ pub async fn rerank(
         .execute(&mut *tx)
         .await?;
     }
+    sqlx::query(
+        "UPDATE artist_schedule SET rank_at = NULL, rank_requested = false
+         WHERE kind = $1 AND mbid = $2",
+    )
+    .bind(jobs::KIND_SIMILAR)
+    .bind(mbid)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

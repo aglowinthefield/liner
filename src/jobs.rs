@@ -1,10 +1,12 @@
 //! A small job queue in Postgres. Jobs are claimed with a lease, so a worker that dies
 //! mid-job leaves the job to be picked up again after the lease runs out.
+//!
+//! `artist_schedule` holds when each artist may get another job.
 
-use sqlx::PgPool;
+use std::time::Duration;
+
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
-
-use crate::sources::MissingSources;
 
 pub const KIND_SIMILAR: &str = "similar";
 pub const KIND_ENRICH: &str = "enrich";
@@ -13,6 +15,7 @@ pub const STATUSES: [&str; 4] = ["pending", "running", "done", "failed"];
 
 pub const MAX_ATTEMPTS: i32 = 3;
 const LEASE_MINUTES: i32 = 10;
+const FAILED_RETRY_SECS: f64 = 60.0 * 60.0;
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct Job {
@@ -22,17 +25,132 @@ pub struct Job {
     pub attempts: i32,
 }
 
-/// Queues a job unless the same job is already pending or running. Returns true if it was queued.
-pub async fn enqueue(pool: &PgPool, kind: &str, mbid: Uuid) -> anyhow::Result<bool> {
-    let queued = sqlx::query(
-        "INSERT INTO jobs (kind, mbid) VALUES ($1, $2)
-         ON CONFLICT (kind, mbid) WHERE status IN ('pending', 'running') DO NOTHING",
+/// Where the work of one kind for an artist stands.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    /// How long ago a job last finished, if one ever did.
+    pub finished_age_secs: Option<f64>,
+    /// A job is queued or running.
+    pub active: bool,
+}
+
+impl Progress {
+    /// No job has finished yet, and one is on the way.
+    pub fn is_first_job(&self) -> bool {
+        self.active && self.finished_age_secs.is_none()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Scheduled {
+    finished_age_secs: Option<f64>,
+    active: bool,
+    sources_due: bool,
+    rank_due: bool,
+    rank_requested: bool,
+}
+
+/// Queues a job for the artist if its sources may be asked again, or if there is something new
+/// to rank and a caller with `may_rank` asked for it. Every request for an artist comes through
+/// here, and `artist_schedule` alone decides, so this holds without Redis.
+pub async fn request(
+    pool: &PgPool,
+    kind: &str,
+    mbid: Uuid,
+    may_rank: bool,
+) -> anyhow::Result<Progress> {
+    let now: Scheduled = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM now() - s.finished_at)::float8 AS finished_age_secs,
+                j.id IS NOT NULL AS active,
+                coalesce(s.next_at <= now(), true) AS sources_due,
+                coalesce(s.rank_at <= now(), false) AS rank_due,
+                coalesce(s.rank_requested, false) AS rank_requested
+         FROM (SELECT $1::text AS kind, $2::uuid AS mbid) asked
+         LEFT JOIN artist_schedule s ON s.kind = asked.kind AND s.mbid = asked.mbid
+         LEFT JOIN jobs j ON j.kind = asked.kind AND j.mbid = asked.mbid
+                         AND j.status IN ('pending', 'running')",
     )
     .bind(kind)
     .bind(mbid)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(queued.rows_affected() > 0)
+    let mut progress = Progress {
+        finished_age_secs: now.finished_age_secs,
+        active: now.active,
+    };
+    let changes_something = if now.active {
+        may_rank && !now.rank_requested
+    } else {
+        now.sources_due || (now.rank_due && (may_rank || now.rank_requested))
+    };
+    if !changes_something {
+        return Ok(progress);
+    }
+
+    // The upsert locks the row, and so does `complete`. Either a running job sees this rank
+    // request before it finishes, or this sees that the job finished and queues another.
+    let mut tx = pool.begin().await?;
+    let due: bool = sqlx::query_scalar(
+        "INSERT INTO artist_schedule AS s (kind, mbid, rank_requested) VALUES ($1, $2, $3)
+         ON CONFLICT (kind, mbid) DO UPDATE
+         SET rank_requested = s.rank_requested OR EXCLUDED.rank_requested
+         RETURNING s.next_at <= clock_timestamp()
+                OR (s.rank_requested AND coalesce(s.rank_at <= clock_timestamp(), false))",
+    )
+    .bind(kind)
+    .bind(mbid)
+    .bind(may_rank)
+    .fetch_one(&mut *tx)
+    .await?;
+    if due {
+        sqlx::query(
+            "INSERT INTO jobs (kind, mbid) VALUES ($1, $2)
+             ON CONFLICT (kind, mbid) WHERE status IN ('pending', 'running') DO NOTHING",
+        )
+        .bind(kind)
+        .bind(mbid)
+        .execute(&mut *tx)
+        .await?;
+        progress.active = true;
+    }
+    tx.commit().await?;
+    Ok(progress)
+}
+
+/// Whether a job may ask the artist's sources. A job can also be queued only to rank.
+pub async fn sources_due(pool: &PgPool, kind: &str, mbid: Uuid) -> anyhow::Result<bool> {
+    let due: Option<bool> = sqlx::query_scalar(
+        "SELECT next_at <= now() FROM artist_schedule WHERE kind = $1 AND mbid = $2",
+    )
+    .bind(kind)
+    .bind(mbid)
+    .fetch_optional(pool)
+    .await?;
+    Ok(due.unwrap_or(true))
+}
+
+/// Records that a job asked the artist's sources, and when to ask them again. With
+/// `new_candidates`, a ranking becomes due, unless one already waits for a later time.
+pub async fn sources_asked(
+    conn: &mut PgConnection,
+    kind: &str,
+    mbid: Uuid,
+    next_in: Duration,
+    new_candidates: bool,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO artist_schedule AS s (kind, mbid, next_at, rank_at)
+         VALUES ($1, $2, now() + make_interval(secs => $3), CASE WHEN $4 THEN now() END)
+         ON CONFLICT (kind, mbid) DO UPDATE
+         SET next_at = EXCLUDED.next_at, rank_at = coalesce(s.rank_at, EXCLUDED.rank_at)",
+    )
+    .bind(kind)
+    .bind(mbid)
+    .bind(next_in.as_secs_f64())
+    .bind(new_candidates)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Takes the oldest due job whose kind is not in `skip`, or None if there is nothing to do.
@@ -55,36 +173,66 @@ pub async fn claim(pool: &PgPool, skip: &[&str]) -> anyhow::Result<Option<Job>> 
     .await?)
 }
 
-/// Marks the job done. With sources missing, `last_error` says why and `run_after` holds the
-/// time from which [`latest`] reports a retry as due.
+/// Marks the job done. `missing` says which sources it could not reach. If a caller asked for a
+/// ranking after the job had checked for one, the job goes back in the queue instead. `can_rank`
+/// is whether this worker has an LLM.
 pub async fn complete(
     pool: &PgPool,
     job: &Job,
-    missing: Option<&MissingSources>,
+    missing: Option<&str>,
+    can_rank: bool,
 ) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let rank_now: bool = sqlx::query_scalar(
+        "INSERT INTO artist_schedule AS s (kind, mbid, finished_at) VALUES ($1, $2, now())
+         ON CONFLICT (kind, mbid) DO UPDATE
+         SET finished_at = now(), rank_requested = s.rank_requested AND s.rank_at IS NOT NULL
+         RETURNING s.rank_requested AND coalesce(s.rank_at <= clock_timestamp(), false)",
+    )
+    .bind(&job.kind)
+    .bind(job.mbid)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query(
-        "UPDATE jobs SET status = 'done', last_error = $2, updated_at = now(),
-                run_after = now() + make_interval(secs => $3)
+        "UPDATE jobs SET status = CASE WHEN $3 THEN 'pending' ELSE 'done' END, attempts = 0,
+                last_error = $2, updated_at = now(), run_after = now()
          WHERE id = $1",
     )
     .bind(job.id)
-    .bind(missing.map(|m| m.errors.as_str()))
-    .bind(missing.map_or(0.0, |m| m.retry_in.as_secs_f64()))
-    .execute(pool)
+    .bind(missing)
+    .bind(rank_now && can_rank)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-/// Puts the job back with a growing delay, or marks it failed after the last attempt.
+/// Puts the job back with a growing delay. After the last attempt, marks it failed and leaves
+/// the artist alone for [`FAILED_RETRY_SECS`].
 pub async fn fail(pool: &PgPool, job: &Job, error: &str) -> anyhow::Result<()> {
     if job.attempts >= MAX_ATTEMPTS {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO artist_schedule AS s (kind, mbid, next_at)
+             VALUES ($1, $2, now() + make_interval(secs => $3))
+             ON CONFLICT (kind, mbid) DO UPDATE
+             SET next_at = GREATEST(s.next_at, EXCLUDED.next_at),
+                 rank_at = CASE WHEN s.rank_at IS NOT NULL
+                                THEN GREATEST(s.rank_at, EXCLUDED.next_at) END",
+        )
+        .bind(&job.kind)
+        .bind(job.mbid)
+        .bind(FAILED_RETRY_SECS)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE jobs SET status = 'failed', last_error = $2, updated_at = now() WHERE id = $1",
         )
         .bind(job.id)
         .bind(error)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
     } else {
         sqlx::query(
             "UPDATE jobs SET status = 'pending', last_error = $2, updated_at = now(),
@@ -101,12 +249,7 @@ pub async fn fail(pool: &PgPool, job: &Job, error: &str) -> anyhow::Result<()> {
 }
 
 /// Puts the job back without using up an attempt, to run again after `delay`.
-pub async fn defer(
-    pool: &PgPool,
-    job: &Job,
-    delay: std::time::Duration,
-    reason: &str,
-) -> anyhow::Result<()> {
+pub async fn defer(pool: &PgPool, job: &Job, delay: Duration, reason: &str) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE jobs SET status = 'pending', attempts = GREATEST(attempts - 1, 0), last_error = $2,
                 updated_at = now(), run_after = now() + make_interval(secs => $3)
@@ -147,30 +290,5 @@ pub async fn stats(pool: &PgPool) -> anyhow::Result<Vec<QueueStat>> {
          FROM jobs GROUP BY kind, status",
     )
     .fetch_all(pool)
-    .await?)
-}
-
-/// The newest job of one kind for an artist, and whether an earlier one finished.
-#[derive(Debug, sqlx::FromRow)]
-pub struct Latest {
-    pub status: String,
-    pub age_secs: f64,
-    /// The job is done but missed a source, and that source may be asked again.
-    pub retry_due: bool,
-    /// Age of the newest job that is done. It can be older than this job.
-    pub done_age_secs: Option<f64>,
-}
-
-pub async fn latest(pool: &PgPool, kind: &str, mbid: Uuid) -> anyhow::Result<Option<Latest>> {
-    Ok(sqlx::query_as(
-        "SELECT status, EXTRACT(EPOCH FROM now() - updated_at)::float8 AS age_secs,
-                status = 'done' AND last_error IS NOT NULL AND run_after <= now() AS retry_due,
-                (SELECT EXTRACT(EPOCH FROM now() - max(updated_at))::float8 FROM jobs
-                 WHERE kind = $1 AND mbid = $2 AND status = 'done') AS done_age_secs
-         FROM jobs WHERE kind = $1 AND mbid = $2 ORDER BY id DESC LIMIT 1",
-    )
-    .bind(kind)
-    .bind(mbid)
-    .fetch_optional(pool)
     .await?)
 }

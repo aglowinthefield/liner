@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     enrich, jobs, lastfm_cap, similar,
-    sources::{MissingSources, RateLimited},
+    sources::{describe, Described, MissingSources, RateLimited},
     AppState,
 };
 
@@ -87,10 +87,7 @@ async fn run_once(state: &AppState, skip: &[&str]) -> anyhow::Result<Option<Stri
     let started = Instant::now();
     let outcome = match tokio::time::timeout(JOB_TIMEOUT, process(state, &job)).await {
         Ok(r) => r,
-        Err(_) => Err(anyhow::anyhow!(
-            "timed out after {}s",
-            JOB_TIMEOUT.as_secs()
-        )),
+        Err(_) => Err(Described(format!("timed out after {}s", JOB_TIMEOUT.as_secs())).into()),
     };
     let kind: &'static str = jobs::KINDS
         .into_iter()
@@ -98,10 +95,13 @@ async fn run_once(state: &AppState, skip: &[&str]) -> anyhow::Result<Option<Stri
         .unwrap_or("other");
     metrics::histogram!("liner_job_duration_seconds", "kind" => kind)
         .record(started.elapsed().as_secs_f64());
+    let can_rank = state.llm.is_some();
     let (label, recorded) = match outcome {
-        Ok(None) => ("done", jobs::complete(&state.pool, &job, None).await),
-        Ok(Some(mut missing)) => {
-            missing.errors = without_query_strings(&missing.errors);
+        Ok(None) => (
+            "done",
+            jobs::complete(&state.pool, &job, None, can_rank).await,
+        ),
+        Ok(Some(missing)) => {
             tracing::warn!(
                 "job {} ({} {}) finished without some sources: {}",
                 job.id,
@@ -111,11 +111,11 @@ async fn run_once(state: &AppState, skip: &[&str]) -> anyhow::Result<Option<Stri
             );
             (
                 "partial",
-                jobs::complete(&state.pool, &job, Some(&missing)).await,
+                jobs::complete(&state.pool, &job, Some(&missing.errors), can_rank).await,
             )
         }
         Err(e) => {
-            let error = without_query_strings(&format!("{e:#}"));
+            let error = describe(&e);
             if let Some(limited) = e.downcast_ref::<RateLimited>() {
                 let pause = limited.pause();
                 tracing::warn!(
@@ -157,38 +157,6 @@ async fn process(state: &AppState, job: &jobs::Job) -> anyhow::Result<Option<Mis
     match job.kind.as_str() {
         jobs::KIND_SIMILAR => similar::run_job(state, job.mbid).await,
         jobs::KIND_ENRICH => enrich::run_job(state, job.mbid).await,
-        other => anyhow::bail!("unknown job kind `{other}`"),
-    }
-}
-
-/// Cuts the query string off every URL in an error message, because it can hold an API key.
-fn without_query_strings(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme) = rest.find("://") {
-        let end = rest[scheme..]
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>'))
-            .map_or(rest.len(), |i| scheme + i);
-        let query = rest[scheme..end].find('?').map(|i| scheme + i);
-        out.push_str(&rest[..query.unwrap_or(end)]);
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::without_query_strings;
-
-    #[test]
-    fn query_strings_are_cut_and_the_rest_is_kept() {
-        assert_eq!(
-            without_query_strings(
-                "why? HTTP 403 for url (https://a.example/2.0/?api_key=secret&mbid=1); then http://b.example/x?y=1"
-            ),
-            "why? HTTP 403 for url (https://a.example/2.0/); then http://b.example/x"
-        );
-        assert_eq!(without_query_strings("no url?"), "no url?");
+        _ => Err(Described("unknown job kind".into()).into()),
     }
 }

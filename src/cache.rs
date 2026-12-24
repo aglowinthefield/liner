@@ -1,12 +1,20 @@
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
-use crate::musicbrainz::NotFound;
+use crate::{
+    musicbrainz::NotFound,
+    sources::{describe, Described},
+};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
 const SEARCH_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
+/// Longest a caller waits for an answer. It covers two lookups in a row, the most one fetch makes.
+/// Without it, a caller could wait on and on for fetches that other callers start and abandon.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest any Redis command may take, including the wait for a reconnect.
+const REDIS_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct Cache {
@@ -42,7 +50,7 @@ impl Cache {
     where
         T: Serialize + DeserializeOwned,
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         self.get_or_fetch_with_ttl(key, DEFAULT_TTL, fetch).await
     }
@@ -51,7 +59,7 @@ impl Cache {
     where
         T: Serialize + DeserializeOwned,
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         self.get_or_fetch_with_ttl(key, SEARCH_TTL, fetch).await
     }
@@ -65,7 +73,7 @@ impl Cache {
     where
         T: Serialize + DeserializeOwned,
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         let load = async {
             // Try cache first, fall through on any error
@@ -83,20 +91,25 @@ impl Cache {
 
             Ok(json.into())
         };
-        match self.in_flight.try_get_with_by_ref(key, load).await {
-            Ok(json) => Ok(serde_json::from_str(&json)?),
+        let shared = self.in_flight.try_get_with_by_ref(key, load);
+        match tokio::time::timeout(FETCH_TIMEOUT, shared).await {
+            Ok(Ok(json)) => Ok(serde_json::from_str(&json)?),
             // Every waiting caller gets the same error, so rebuild one each can own.
-            Err(e) if e.is::<NotFound>() => Err(NotFound.into()),
-            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            Ok(Err(e)) if e.is::<NotFound>() => Err(NotFound.into()),
+            Ok(Err(e)) => Err(Described(describe(&e)).into()),
+            Err(_) => {
+                let limit = FETCH_TIMEOUT.as_secs();
+                Err(Described(format!("no answer within {limit}s")).into())
+            }
         }
     }
 
     /// Adds `by` to a fixed-window counter and returns the new count.
     pub async fn incr_window(&self, key: &str, by: u64, window: Duration) -> anyhow::Result<u64> {
         let mut conn = self.conn.clone();
-        let count: u64 = conn.incr(key, by).await?;
+        let count: u64 = in_time(conn.incr(key, by)).await?;
         if count == by {
-            let _: () = conn.expire(key, window.as_secs() as i64).await?;
+            let _: () = in_time(conn.expire(key, window.as_secs() as i64)).await?;
         }
         Ok(count)
     }
@@ -104,19 +117,19 @@ impl Cache {
     /// Sets a flag key that expires after `ttl`. Errors are ignored.
     pub async fn mark(&self, key: &str, ttl: Duration) {
         let mut conn = self.conn.clone();
-        let _: Result<(), _> = conn.set_ex(key, 1, ttl.as_secs()).await;
+        let _: anyhow::Result<()> = in_time(conn.set_ex(key, 1, ttl.as_secs())).await;
     }
 
     /// True if `key` was set with [`Cache::mark`] and has not expired. Errors count as false.
     pub async fn is_marked(&self, key: &str) -> bool {
         let mut conn = self.conn.clone();
-        conn.exists(key).await.unwrap_or(false)
+        in_time(conn.exists(key)).await.unwrap_or(false)
     }
 
     /// The stored JSON, if it still parses as a `T`.
     async fn get<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<String>> {
         let mut conn = self.conn.clone();
-        let raw: Option<String> = conn.get(key).await?;
+        let raw: Option<String> = in_time(conn.get(key)).await?;
         if let Some(json) = &raw {
             serde_json::from_str::<T>(json)?;
         }
@@ -125,7 +138,11 @@ impl Cache {
 
     async fn set(&self, key: &str, json: &str, ttl: Duration) -> anyhow::Result<()> {
         let mut conn = self.conn.clone();
-        conn.set_ex::<_, _, ()>(key, json, ttl.as_secs()).await?;
+        in_time(conn.set_ex::<_, _, ()>(key, json, ttl.as_secs())).await?;
         Ok(())
     }
+}
+
+async fn in_time<T>(command: impl Future<Output = redis::RedisResult<T>>) -> anyhow::Result<T> {
+    Ok(tokio::time::timeout(REDIS_TIMEOUT, command).await??)
 }

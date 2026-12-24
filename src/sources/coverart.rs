@@ -85,7 +85,8 @@ impl CoverArt {
             .client
             .head(format!("{}/release-group/{mbid}/front-250", self.base_url))
             .send()
-            .await?;
+            .await
+            .map_err(|e| super::http_error("coverartarchive", &e))?;
         let status = resp.status();
         if status.is_redirection() || status.is_success() {
             Ok(true)

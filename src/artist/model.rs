@@ -117,7 +117,7 @@ async fn fetch_artist(base_url: &str, mbid: Uuid) -> Result<ArtistDetail> {
 
     // Fetch artist details and release groups in parallel
     let (artist, rg_browse) = tokio::join!(
-        musicbrainz::get_json::<WsArtistLookup>(
+        musicbrainz::get_entity::<WsArtistLookup>(
             &artist_url,
             &[("inc", "url-rels"), ("fmt", "json")]
         ),

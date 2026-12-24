@@ -1,6 +1,10 @@
-//! Drives the router against a fake MusicBrainz server. Needs Redis (`docker compose up -d redis`).
+//! Drives the router against a fake MusicBrainz server. Needs Postgres and Redis
+//! (`docker compose up -d`).
+
+mod common;
 
 use axum::{body::Body, extract::Query, http::Request, routing::get, Json, Router};
+use common::{redis_url, Database};
 use http_body_util::BodyExt;
 use liner::{build_router, cache::Cache, AppState};
 use serde_json::{json, Value};
@@ -77,11 +81,10 @@ async fn fake_mb() -> String {
     url
 }
 
-async fn router() -> Router {
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let cache = Cache::connect(&redis_url).await.unwrap();
+async fn router(db: &Database) -> Router {
+    let cache = Cache::connect(&redis_url()).await.unwrap();
     build_router(AppState {
-        pool: sqlx::PgPool::connect_lazy("postgres://liner:liner@localhost:5433/liner").unwrap(),
+        pool: db.pool.clone(),
         cache,
         mb_api_url: fake_mb().await,
         wiki: Default::default(),
@@ -110,8 +113,9 @@ async fn call(app: Router, req: Request<Body>) -> (u16, Value) {
 
 #[tokio::test]
 async fn artist_sorts_release_groups_newest_first() {
+    let db = Database::new().await;
     let (status, body) = call(
-        router().await,
+        router(&db).await,
         Request::get(format!("/v1/artist/{ARTIST}"))
             .body(Body::empty())
             .unwrap(),
@@ -126,9 +130,10 @@ async fn artist_sorts_release_groups_newest_first() {
 
 #[tokio::test]
 async fn match_is_confident_on_exact_title() {
+    let db = Database::new().await;
     let uri = "/v1/match?artist=Fake%20Band&album=Fake%20Album";
     let (status, body) = call(
-        router().await,
+        router(&db).await,
         Request::get(uri).body(Body::empty()).unwrap(),
     )
     .await;
@@ -142,27 +147,29 @@ async fn match_is_confident_on_exact_title() {
 
 #[tokio::test]
 async fn match_falls_back_to_the_artist_name() {
+    let db = Database::new().await;
     let get = |artist: &str| {
         Request::get(format!("/v1/match?artist={artist}&album=Missing%20Album"))
             .body(Body::empty())
             .unwrap()
     };
-    let (_, body) = call(router().await, get("Credited%20Differently")).await;
+    let (_, body) = call(router(&db).await, get("Credited%20Differently")).await;
     assert_eq!(body["status"], "not_found");
     assert_eq!(body["artist_mbid"], ARTIST);
     assert!(body["release_group_mbid"].is_null());
 
     // Two artists share the name, so it is not a match.
-    let (_, body) = call(router().await, get("Twin")).await;
+    let (_, body) = call(router(&db).await, get("Twin")).await;
     assert!(body["artist_mbid"].is_null());
-    let (_, body) = call(router().await, get("Nobody")).await;
+    let (_, body) = call(router(&db).await, get("Nobody")).await;
     assert!(body["artist_mbid"].is_null());
 }
 
 #[tokio::test]
 async fn match_rejects_empty_album() {
+    let db = Database::new().await;
     let (status, _) = call(
-        router().await,
+        router(&db).await,
         Request::get("/v1/match?artist=x&album=")
             .body(Body::empty())
             .unwrap(),
@@ -173,13 +180,14 @@ async fn match_rejects_empty_album() {
 
 #[tokio::test]
 async fn entity_names_resolves_release_group() {
+    let db = Database::new().await;
     let req = Request::post("/v1/entities/names")
         .header("content-type", "application/json")
         .body(Body::from(
             json!({"entities": [{"entity_type": "release-group", "mbid": RG}]}).to_string(),
         ))
         .unwrap();
-    let (status, body) = call(router().await, req).await;
+    let (status, body) = call(router(&db).await, req).await;
     assert_eq!(status, 200);
     assert_eq!(body["entities"][0]["name"], "Fake Album");
     assert_eq!(body["entities"][0]["artist_name"], "Fake Band");

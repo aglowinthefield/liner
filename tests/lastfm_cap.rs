@@ -1,8 +1,10 @@
-//! Stored Last.fm data stays under the cap in its terms. One test, because it fills the
-//! shared tables. Needs Postgres and Redis (`docker compose up -d`).
+//! Stored Last.fm data stays under the cap in its terms. Needs Postgres and Redis (`docker compose up -d`).
+
+mod common;
 
 use std::time::Duration;
 
+use common::{redis_url, Database};
 use liner::{cache::Cache, lastfm_cap, ratelimit::RateLimitConfig, worker, AppState};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -54,16 +56,8 @@ async fn rows(pool: &PgPool, id: Uuid) -> [i64; 4] {
 
 #[tokio::test]
 async fn the_worker_drops_the_oldest_lastfm_data_over_the_cap() {
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
-    let pool = PgPool::connect(&db_url).await.unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
-    sqlx::query("DELETE FROM jobs")
-        .execute(&pool)
-        .await
-        .unwrap();
-    lastfm_cap::trim(&pool, 0).await.unwrap();
+    let db = Database::new().await;
+    let pool = db.pool.clone();
 
     let old = store_artist(&pool, 2, 10_000).await;
     let new = store_artist(&pool, 1, 10_000).await;
@@ -79,7 +73,7 @@ async fn the_worker_drops_the_oldest_lastfm_data_over_the_cap() {
     }
     let state = AppState {
         pool: pool.clone(),
-        cache: Cache::connect(&redis_url).await.unwrap(),
+        cache: Cache::connect(&redis_url()).await.unwrap(),
         mb_api_url: String::new(),
         wiki: Default::default(),
         lastfm: None,
@@ -112,10 +106,21 @@ async fn the_worker_drops_the_oldest_lastfm_data_over_the_cap() {
         (20_000_000..=lastfm_cap::MAX_BYTES).contains(&stored),
         "{stored} bytes"
     );
+}
 
-    // The Wikipedia bios made for this test are 60 MB as well.
-    sqlx::query("DELETE FROM artist_bios WHERE octet_length(summary) >= 10000")
-        .execute(&pool)
-        .await
-        .unwrap();
+#[tokio::test]
+async fn fresh_tags_without_a_bio_outlive_older_data() {
+    let db = Database::new().await;
+    let old = store_artist(&db.pool, 24, 10_000).await;
+    let tagged = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO artist_tags (mbid, source, name, position) VALUES ($1, 'lastfm', 'rock', 0)",
+    )
+    .bind(tagged)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(lastfm_cap::trim(&db.pool, 5_000).await.unwrap(), 1);
+    assert_eq!(rows(&db.pool, old).await[1], 0);
+    assert_eq!(rows(&db.pool, tagged).await[1], 1);
 }

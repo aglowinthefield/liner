@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+
+use crate::sources::{http_error, read_json, unreadable, Described};
 
 #[derive(Clone)]
 pub struct Llm {
@@ -30,8 +32,9 @@ impl Llm {
         }
     }
 
-    /// Counts one artist against today's cap. Returns false once the cap is used up.
-    pub async fn take_daily_slot(&self, pool: &PgPool) -> bool {
+    /// Counts one artist against today's cap. Returns false once the cap is used up. An error
+    /// means the artist was not counted, so don't rank it.
+    pub async fn take_daily_slot(&self, pool: &PgPool) -> Result<bool> {
         let taken = sqlx::query(
             "INSERT INTO llm_daily_usage AS used (day, artists)
              SELECT (now() AT TIME ZONE 'utc')::date, 1 WHERE $1 > 0
@@ -39,15 +42,8 @@ impl Llm {
         )
         .bind(i64::from(self.daily_cap))
         .execute(pool)
-        .await;
-        match taken {
-            Ok(done) => done.rows_affected() == 1,
-            // If we can't count, refuse rather than risk unbounded spend.
-            Err(e) => {
-                tracing::warn!("llm daily cap counter failed: {e}");
-                false
-            }
-        }
+        .await?;
+        Ok(taken.rows_affected() == 1)
     }
 
     /// Sends a system and user message and returns the reply parsed as JSON matching `schema`.
@@ -81,7 +77,7 @@ impl Llm {
             Err(e) => {
                 metrics::counter!("liner_llm_requests_total", "outcome" => "network_error")
                     .increment(1);
-                return Err(e.without_url().into());
+                return Err(http_error("llm", &e).into());
             }
         };
         let status = resp.status();
@@ -93,22 +89,14 @@ impl Llm {
             "error"
         };
         metrics::counter!("liner_llm_requests_total", "outcome" => outcome).increment(1);
-        // The body of a 401 can quote part of the key.
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("llm returned {status}");
-        }
+        // Its body can quote the key or the request, so it is left out.
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let text = text.replace(&self.api_key, "[key]");
-            anyhow::bail!(
-                "llm returned {status}: {}",
-                text.chars().take(300).collect::<String>()
-            );
+            return Err(Described(format!("llm answered HTTP {status}")).into());
         }
-        let reply: Value = resp.json().await.map_err(|e| e.without_url())?;
+        let reply: Value = read_json("llm", resp).await?;
         let content = reply["choices"][0]["message"]["content"]
             .as_str()
-            .context("llm reply has no content")?;
-        serde_json::from_str(content).context("llm reply is not valid JSON")
+            .ok_or_else(|| unreadable("llm"))?;
+        Ok(serde_json::from_str(content).map_err(|_| unreadable("llm"))?)
     }
 }

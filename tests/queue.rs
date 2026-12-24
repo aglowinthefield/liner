@@ -1,6 +1,7 @@
 //! The job queue's handling of rate limits, retries, and scrape metrics.
-//! One test, because it clears the shared queue.
 //! Needs Postgres and Redis (`docker compose up -d`).
+
+mod common;
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -13,6 +14,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use common::{redis_url, Database};
 use liner::{
     cache::Cache, jobs, ratelimit::RateLimitConfig, sources::wikipedia::Wikipedia, worker, AppState,
 };
@@ -58,20 +60,13 @@ async fn fake_limited_wikidata() -> (String, Arc<AtomicUsize>) {
 
 #[tokio::test]
 async fn rate_limit_pauses_the_source_without_using_attempts() {
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
-    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
-    sqlx::query("DELETE FROM jobs")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let db = Database::new().await;
+    let pool = db.pool.clone();
 
     let (wikidata, hits) = fake_limited_wikidata().await;
     let state = AppState {
         pool: pool.clone(),
-        cache: Cache::connect(&redis_url).await.unwrap(),
+        cache: Cache::connect(&redis_url()).await.unwrap(),
         mb_api_url: fake_mb().await,
         wiki: Wikipedia::new(&wikidata, &wikidata),
         lastfm: None,
@@ -87,9 +82,11 @@ async fn rate_limit_pauses_the_source_without_using_attempts() {
     };
 
     let mbid = Uuid::new_v4();
-    jobs::enqueue(&pool, jobs::KIND_ENRICH, mbid).await.unwrap();
+    jobs::request(&pool, jobs::KIND_ENRICH, mbid, false)
+        .await
+        .unwrap();
     let other = Uuid::new_v4();
-    jobs::enqueue(&pool, jobs::KIND_ENRICH, other)
+    jobs::request(&pool, jobs::KIND_ENRICH, other, false)
         .await
         .unwrap();
 
@@ -128,9 +125,4 @@ async fn rate_limit_pauses_the_source_without_using_attempts() {
         .find(|s| s.kind == "enrich" && s.status == "pending")
         .unwrap();
     assert_eq!(pending.count, 2);
-
-    sqlx::query("DELETE FROM jobs")
-        .execute(&pool)
-        .await
-        .unwrap();
 }

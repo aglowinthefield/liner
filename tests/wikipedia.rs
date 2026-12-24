@@ -1,6 +1,8 @@
 //! Artist enrichment against fake MusicBrainz, Wikidata, and Wikipedia servers.
 //! Needs Postgres and Redis (`docker compose up -d`).
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -14,11 +16,13 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use common::{redis_url, Database};
 use http_body_util::BodyExt;
 use liner::{
     build_router, cache::Cache, ratelimit::RateLimitConfig, sources::wikipedia::Wikipedia, AppState,
 };
 use serde_json::{json, Value};
+use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -82,15 +86,10 @@ async fn fake_wiki() -> (String, Arc<AtomicUsize>) {
     (url, hits)
 }
 
-async fn app(wiki_url: &str) -> (Router, AppState) {
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
-    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
+async fn app(pool: &PgPool, wiki_url: &str) -> (Router, AppState) {
     let state = AppState {
-        pool,
-        cache: Cache::connect(&redis_url).await.unwrap(),
+        pool: pool.clone(),
+        cache: Cache::connect(&redis_url()).await.unwrap(),
         mb_api_url: fake_mb().await,
         wiki: Wikipedia::new(wiki_url, wiki_url),
         lastfm: None,
@@ -124,7 +123,8 @@ async fn get_json(app: &Router, uri: &str) -> (u16, Value) {
 #[tokio::test]
 async fn artist_gets_bio_and_images_then_serves_from_postgres() {
     let (wiki_url, hits) = fake_wiki().await;
-    let (app, state) = app(&wiki_url).await;
+    let db = Database::new().await;
+    let (app, state) = app(&db.pool, &wiki_url).await;
     let id = Uuid::new_v4();
     let uri = format!("/v1/artist/{id}");
 
@@ -146,12 +146,7 @@ async fn artist_gets_bio_and_images_then_serves_from_postgres() {
             .unwrap();
     assert_eq!(queued, 1);
 
-    liner::enrich::run_job(&state, id).await.unwrap();
-    sqlx::query("UPDATE jobs SET status = 'done' WHERE kind = 'enrich' AND mbid = $1")
-        .bind(id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    assert!(liner::worker::run_one(&state).await.unwrap());
 
     let (status, body) = get_json(&app, &uri).await;
     assert_eq!(status, 200);
@@ -178,7 +173,8 @@ async fn artist_gets_bio_and_images_then_serves_from_postgres() {
 #[tokio::test]
 async fn artist_without_wikidata_link_has_no_bio() {
     let (wiki_url, hits) = fake_wiki().await;
-    let (app, state) = app(&wiki_url).await;
+    let db = Database::new().await;
+    let (app, state) = app(&db.pool, &wiki_url).await;
     let id = format!("ffffffff-{}", &Uuid::new_v4().to_string()[9..]);
     let (status, _) = get_json(&app, &format!("/v1/artist/{id}")).await;
     assert_eq!(status, 200);
@@ -193,7 +189,8 @@ async fn artist_without_wikidata_link_has_no_bio() {
 
 #[tokio::test]
 async fn wikipedia_outage_still_serves_artist_and_fails_the_job() {
-    let (app, state) = app("http://127.0.0.1:1").await;
+    let db = Database::new().await;
+    let (app, state) = app(&db.pool, "http://127.0.0.1:1").await;
     let id = Uuid::new_v4();
     let (status, body) = get_json(&app, &format!("/v1/artist/{id}")).await;
     assert_eq!(status, 200);
@@ -204,7 +201,8 @@ async fn wikipedia_outage_still_serves_artist_and_fails_the_job() {
 #[tokio::test]
 async fn unknown_artist_is_404() {
     let (wiki_url, _) = fake_wiki().await;
-    let (app, _) = app(&wiki_url).await;
+    let db = Database::new().await;
+    let (app, _) = app(&db.pool, &wiki_url).await;
     let id = format!("00000000-{}", &Uuid::new_v4().to_string()[9..]);
     let (status, _) = get_json(&app, &format!("/v1/artist/{id}")).await;
     assert_eq!(status, 404);

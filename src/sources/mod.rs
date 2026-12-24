@@ -15,6 +15,8 @@ use reqwest::StatusCode;
 use serde::{de::DeserializeOwned, Serialize};
 use utoipa::ToSchema;
 
+use crate::musicbrainz::NotFound;
+
 pub const USER_AGENT: &str = "liner/0.1 (https://github.com/aglowinthefield/liner)";
 
 pub fn http_client(timeout_secs: u64) -> reqwest::Client {
@@ -41,6 +43,58 @@ pub struct Attribution {
     pub name: String,
     /// The source's page for the artist.
     pub url: String,
+}
+
+/// An error in liner's own words, safe to log and store.
+#[derive(Debug, Clone)]
+pub struct Described(pub String);
+
+impl std::fmt::Display for Described {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Described {}
+
+/// The text to log and store for a failed job. An error of a type not listed here can quote a
+/// service's answer or a URL, and with them an API key, so its text is left out.
+pub fn describe(e: &anyhow::Error) -> String {
+    if let Some(e) = e.downcast_ref::<Described>() {
+        e.to_string()
+    } else if let Some(e) = e.downcast_ref::<RateLimited>() {
+        e.to_string()
+    } else if let Some(e) = e.downcast_ref::<Refused>() {
+        e.to_string()
+    } else if let Some(e) = e.downcast_ref::<NotFound>() {
+        e.to_string()
+    } else if let Some(e) = e.downcast_ref::<sqlx::Error>() {
+        match e.as_database_error().and_then(|e| e.code()) {
+            Some(code) => format!("database error {code}"),
+            None => "database error".into(),
+        }
+    } else {
+        "unexpected error".into()
+    }
+}
+
+/// Describes a failed HTTP exchange. The error's own text holds the URL.
+pub fn http_error(source: &str, e: &reqwest::Error) -> Described {
+    let problem = if e.is_timeout() {
+        "timed out"
+    } else if e.is_connect() {
+        "could not be reached"
+    } else if e.is_decode() {
+        return unreadable(source);
+    } else {
+        "broke off the exchange"
+    };
+    Described(format!("{source} {problem}"))
+}
+
+/// For an answer that is not what the source documents. The parser's error can quote it.
+pub fn unreadable(source: &str) -> Described {
+    Described(format!("{source} sent an answer liner cannot read"))
 }
 
 /// An outside service answered 429.
@@ -139,8 +193,8 @@ impl Gate {
 const FAILED_SOURCE_RETRY: Duration = Duration::from_secs(15 * 60);
 const REFUSED_SOURCE_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// Sources a finished job could not reach. The job still counts as done. The first request
-/// for the artist after `retry_in` queues another job to fill the gap.
+/// Sources a job could not reach. The job still counts as done. The first request for the
+/// artist after `retry_in` queues another job to fill the gap.
 #[derive(Debug)]
 pub struct MissingSources {
     pub errors: String,
@@ -159,7 +213,7 @@ pub fn settle(
     }
     let errors = failures
         .iter()
-        .map(|(source, e)| format!("{source}: {e:#}"))
+        .map(|(source, e)| format!("{source}: {}", describe(e)))
         .collect::<Vec<_>>()
         .join("; ");
     let mut retryable: Vec<anyhow::Error> = failures
@@ -180,7 +234,7 @@ pub fn settle(
     if retryable.iter().all(|e| e.is::<RateLimited>()) {
         return Err(retryable.remove(0));
     }
-    Err(anyhow::anyhow!(errors))
+    Err(Described(errors).into())
 }
 
 /// Sends a request, counts it in `liner_source_requests_total{source, outcome}`, and turns a
@@ -197,8 +251,7 @@ pub async fn send(
         Ok(r) => r,
         Err(e) => {
             count("network_error");
-            // The URL's query string can hold our API key.
-            return Err(e.without_url().into());
+            return Err(http_error(source, &e).into());
         }
     };
     let status = resp.status();
@@ -237,12 +290,15 @@ pub fn check_status(source: &'static str, status: StatusCode) -> Result<()> {
         .into());
     }
     if status.is_client_error() || status.is_server_error() {
-        anyhow::bail!("{source} answered HTTP {status}");
+        return Err(Described(format!("{source} answered HTTP {status}")).into());
     }
     Ok(())
 }
 
-/// Reads a JSON body. Use it instead of `Response::json`, whose error holds the URL.
-pub async fn read_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
-    resp.json().await.map_err(|e| e.without_url().into())
+/// Reads a JSON body. Use it instead of `Response::json`, whose error can quote the body.
+pub async fn read_json<T: DeserializeOwned>(
+    source: &'static str,
+    resp: reqwest::Response,
+) -> Result<T> {
+    resp.json().await.map_err(|e| http_error(source, &e).into())
 }

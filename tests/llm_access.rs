@@ -1,6 +1,7 @@
 //! Who may make the LLM rank an artist, and how many artists a day.
-//! One test, because it shares the job queue and today's LLM count in Postgres.
 //! Needs Postgres and Redis (`docker compose up -d`).
+
+mod common;
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -14,12 +15,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use common::{Database, RedisProxy};
 use http_body_util::BodyExt;
 use liner::{
-    build_router, cache::Cache, llm::Llm, ratelimit::RateLimitConfig,
+    build_router, cache::Cache, jobs, llm::Llm, ratelimit::RateLimitConfig, similar,
     sources::listenbrainz::ListenBrainz, worker, AppState,
 };
 use serde_json::{json, Value};
+use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -41,7 +44,7 @@ struct Liner {
 }
 
 impl Liner {
-    async fn start(redis_url: &str) -> Self {
+    async fn start(pool: PgPool, redis_url: &str) -> Self {
         let mb = Router::new()
             .route(
                 "/ws/2/artist/{id}",
@@ -68,13 +71,6 @@ impl Liner {
             }),
         );
 
-        let db_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
-        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
-        for reset in ["DELETE FROM jobs", "DELETE FROM llm_daily_usage"] {
-            sqlx::query(reset).execute(&pool).await.unwrap();
-        }
         let key = format!("lk_{}", Uuid::new_v4().simple());
         sqlx::query("INSERT INTO api_keys (name, key_hash) VALUES ('test', $1)")
             .bind(liner::ratelimit::hash_key(&key))
@@ -138,10 +134,9 @@ fn answer(code: u16, status: &str) -> (u16, String) {
 
 #[tokio::test]
 async fn only_api_keys_reach_the_llm_and_the_cap_outlives_redis() {
-    // Its own Redis database, so clearing it leaves other tests alone.
-    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
-    let redis_url = format!("{redis_url}/15");
-    let liner = Liner::start(&redis_url).await;
+    let db = Database::new().await;
+    let redis = RedisProxy::start().await;
+    let liner = Liner::start(db.pool.clone(), &redis.url).await;
     let key = Some(liner.key.as_str());
 
     // An anonymous caller waits for candidates once, then keeps getting them, unranked.
@@ -171,16 +166,30 @@ async fn only_api_keys_reach_the_llm_and_the_cap_outlives_redis() {
     assert_eq!(liner.llm_calls(), 2);
     assert_eq!(liner.similar(second, key).await, answer(200, "ready"));
 
-    // That used up the cap of 2, and clearing Redis does not bring it back.
-    let mut redis = redis::Client::open(redis_url)
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
-    let _: () = redis::cmd("FLUSHDB").query_async(&mut redis).await.unwrap();
+    // That used up the cap of 2, and it holds without Redis.
+    redis.stop().await;
     let third = Uuid::new_v4();
     assert_eq!(liner.similar(third, key).await, answer(202, "pending"));
     liner.run_jobs().await;
     assert_eq!(liner.similar(third, key).await, answer(200, "candidates"));
     assert_eq!(liner.llm_calls(), DAILY_CAP as usize);
+}
+
+/// Mu stops asking once it has candidates, so the request itself must lead to the ranking.
+#[tokio::test]
+async fn a_key_upgrades_a_job_that_is_already_running() {
+    let db = Database::new().await;
+    let liner = Liner::start(db.pool.clone(), &common::redis_url()).await;
+    let artist = Uuid::new_v4();
+    liner.similar(artist, None).await;
+    let job = jobs::claim(&db.pool, &[]).await.unwrap().unwrap();
+    similar::run_job(&liner.state, artist).await.unwrap();
+    // The job has found that nobody asked for a ranking, and now somebody does.
+    let answered = liner.similar(artist, Some(&liner.key)).await;
+    assert_eq!(answered, answer(200, "candidates"));
+    jobs::complete(&db.pool, &job, None, true).await.unwrap();
+
+    liner.run_jobs().await;
+    assert_eq!(liner.llm_calls(), 1);
+    assert_eq!(liner.similar(artist, None).await, answer(200, "ready"));
 }
