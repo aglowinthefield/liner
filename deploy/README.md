@@ -91,7 +91,7 @@ Do all of this before the first push that runs CI's `deploy` job. That push buil
 10. Test the key from your machine. The Droplet must answer `expected a 40-character commit SHA`.
 
     ```bash
-    ssh -i liner-ci deploy@<address> test
+    ssh -i liner-ci -o IdentitiesOnly=yes -o ControlPath=none deploy@<address> test
     ```
 
 11. Push to `main`. When CI is green, `https://liner-next.halfnotes.club/healthz` shows that commit.
@@ -132,11 +132,14 @@ docker exec -i liner-droplet-postgres-1 pg_restore -U postgres \
 
 ## Back up
 
-The backup key writes a dump to stdout. `pg_restore` reads it.
+The backup key writes a dump to stdout. `pg_restore` reads it. Each dump replaces the previous one only when it is complete.
 
 ```bash
-ssh deploy@<droplet> liner > liner.dump
-ssh deploy@<droplet> halfnotes > halfnotes.dump
+umask 077
+for app in liner halfnotes; do
+  ssh -i backup -o IdentitiesOnly=yes -o ControlPath=none deploy@<address> $app > $app.partial &&
+    mv $app.partial $app.dump
+done
 ```
 
 ## Monitor

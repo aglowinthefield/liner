@@ -31,24 +31,21 @@ die() {
 finish() {
   local status=$?
   if ((status != 0)); then
-    rm -f "$state/dumps/$app.partial"
     say "failed while $stage. See $log on the Droplet."
   fi
 }
 
 compose() { docker compose -f compose.yml --env-file /etc/liner/env "$@" </dev/null; }
 
-# The commit in $state/$app.$1: `tag` is the last one started, `good` the last that passed.
-commit() { cat "$state/$app.$1" 2>/dev/null || echo none; }
-
 # Keeps the last 5 dumps, and one from before the first deploy that failed since the last good one.
 # That one stays however many attempts fail, because any of them may have migrated the database.
+# $app.unproven exists from when a deploy starts containers until one passes every check.
 dump() {
   local file
   file=$state/dumps/$app-$(date -u +%Y%m%dT%H%M%SZ).dump
   ./dump.sh "$app" >"$state/dumps/$app.partial"
   mv "$state/dumps/$app.partial" "$file"
-  if [[ $(commit tag) == "$(commit good)" ]]; then
+  if [[ ! -e $state/$app.unproven ]]; then
     ln -f "$file" "$state/dumps/$app-last-good.dump"
   fi
   printf '%s\n' "$state/dumps/$app-2"*.dump | head -n -5 | xargs -r rm --
@@ -89,12 +86,14 @@ esac
 mkdir -p "$state/dumps"
 exec 9>"$state/lock"
 flock -w 900 9 || die "another deploy is still running"
+rm -f "$state/dumps/$app.partial" # from a deploy that died; only the lock's holder may touch it
 
 # Checked under the lock, so a slow CI run can't replace a newer commit. halfnotes's repo is
 # private, so its CI is trusted to send the right commit.
 if [[ $app == liner && -z ${2:-} ]]; then
   begin "checking that it is the tip of main"
-  tip=$(git ls-remote https://github.com/aglowinthefield/liner.git refs/heads/main | cut -f1)
+  tip=$(git ls-remote https://github.com/aglowinthefield/liner.git refs/heads/main |
+    awk '$2 == "refs/heads/main" { print $1 }')
   [[ $sha == "$tip" ]] || die "it is not the tip of main"
 fi
 
@@ -108,7 +107,7 @@ compose up -d --wait --wait-timeout 180 postgres
 dump
 
 begin "starting containers"
-echo "$sha" >"$state/$app.tag"
+touch "$state/$app.unproven"
 if [[ $app == halfnotes ]]; then
   compose up -d --no-deps --wait --wait-timeout 180 "${services[@]}"
 else
@@ -122,4 +121,5 @@ check_images
 if [[ $app == liner ]]; then check_liner_commit; fi
 
 echo "$sha" >"$state/$app.good"
+rm -f "$state/$app.unproven"
 say "$app $sha: deployed"

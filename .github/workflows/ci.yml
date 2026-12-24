@@ -51,8 +51,9 @@ jobs:
     needs: image
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    concurrency: deploy
     permissions: {}
+    # No concurrency group: a late run of an older commit would cancel the newest one's waiting
+    # deploy. deploy.sh has a lock, and refuses any commit that isn't the tip of main.
     steps:
       # The Droplet forces this key to run `deploy/deploy.sh liner`, which reads the commit from
       # the SSH command and fails unless /healthz shows it. This log is public, so the address is a
