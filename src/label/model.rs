@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::cache::Cache;
+use crate::{cache::Cache, musicbrainz};
 
 // --- Public response types ---
 
@@ -122,26 +122,21 @@ pub async fn get_label(base_url: &str, mbid: Uuid, cache: &Cache) -> Result<Labe
 }
 
 async fn fetch_label(base_url: &str, mbid: Uuid) -> Result<LabelDetail> {
-    let client = reqwest::Client::new();
+    let id = mbid.to_string();
+    let label_url = format!("{base_url}/ws/2/label/{mbid}");
+    let browse_url = format!("{base_url}/ws/2/release");
+    let browse_query = [
+        ("label", id.as_str()),
+        ("inc", "artist-credits+release-groups+labels"),
+        ("fmt", "json"),
+        ("limit", "100"),
+    ];
 
-    let (label_resp, releases_resp) = tokio::join!(
-        client
-            .get(format!("{base_url}/ws/2/label/{mbid}"))
-            .query(&[("fmt", "json")])
-            .send(),
-        client
-            .get(format!("{base_url}/ws/2/release"))
-            .query(&[
-                ("label", &mbid.to_string()),
-                ("inc", &"artist-credits+release-groups+labels".to_string()),
-                ("fmt", &"json".to_string()),
-                ("limit", &"100".to_string()),
-            ])
-            .send(),
+    let (label, browse) = tokio::join!(
+        musicbrainz::get_json::<WsLabelLookup>(&label_url, &[("fmt", "json")]),
+        musicbrainz::get_json::<WsReleaseBrowse>(&browse_url, &browse_query),
     );
-
-    let label: WsLabelLookup = crate::musicbrainz::check(label_resp?)?.json().await?;
-    let browse: WsReleaseBrowse = crate::musicbrainz::check(releases_resp?)?.json().await?;
+    let (label, browse) = (label?, browse?);
 
     let (begin_date, end_date) = match label.life_span {
         Some(ls) => (ls.begin, ls.end),

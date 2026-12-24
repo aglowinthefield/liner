@@ -35,7 +35,7 @@ impl Llm {
     pub async fn take_daily_slot(&self, cache: &Cache) -> bool {
         let key = format!("liner:llm:day:{}", chrono::Utc::now().format("%Y-%m-%d"));
         match cache
-            .incr_window(&key, Duration::from_secs(26 * 60 * 60))
+            .incr_window(&key, 1, Duration::from_secs(26 * 60 * 60))
             .await
         {
             Ok(n) => n <= u64::from(self.daily_cap),

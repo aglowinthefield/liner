@@ -1,10 +1,10 @@
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Extension, Json};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{musicbrainz, AppState};
+use crate::{musicbrainz, ratelimit, AppState};
 
 const MAX_BATCH: usize = 100;
 
@@ -24,7 +24,7 @@ pub struct NamesRequest {
 pub struct EntityName {
     pub entity_type: String,
     pub mbid: Uuid,
-    /// `null` when the lookup failed.
+    /// `null` when the lookup failed or MusicBrainz has no such entity.
     pub name: Option<String>,
     pub artist_name: Option<String>,
 }
@@ -39,12 +39,14 @@ pub struct NamesResponse {
     request_body = NamesRequest,
     responses(
         (status = 200, description = "Names in request order", body = NamesResponse),
-        (status = 400, description = "Too many entities"),
+        (status = 400, description = "Too many entities, or more than the caller's limit per minute"),
+        (status = 429, description = "Rate limit exceeded. Each entity counts as one request."),
     ),
     tag = "entities"
 )]
 pub async fn names(
     State(state): State<AppState>,
+    Extension(caller): Extension<ratelimit::Caller>,
     Json(body): Json<NamesRequest>,
 ) -> impl IntoResponse {
     if body.entities.len() > MAX_BATCH {
@@ -56,11 +58,18 @@ pub async fn names(
         )
             .into_response();
     }
+    if let Some(refusal) = ratelimit::charge_batch(&state, &caller, body.entities.len()).await {
+        return refusal;
+    }
     let entities = stream::iter(body.entities)
         .map(|e| {
             let url = state.mb_api_url.clone();
+            let cache = state.cache.clone();
             async move {
-                let info = musicbrainz::lookup_entity(&url, &e.entity_type, e.mbid).await;
+                let info = musicbrainz::lookup_entity(&url, &cache, &e.entity_type, e.mbid)
+                    .await
+                    .map_err(|err| tracing::warn!("name of {} {}: {err:#}", e.entity_type, e.mbid))
+                    .ok();
                 EntityName {
                     entity_type: e.entity_type,
                     mbid: e.mbid,

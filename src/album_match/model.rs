@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::cache::Cache;
+use crate::{cache::Cache, musicbrainz};
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct MatchRequest {
@@ -32,6 +32,24 @@ pub struct AlbumMatch {
     /// album is only a near match but the top candidate's artist name is the one asked for.
     pub artist_mbid: Option<Uuid>,
     pub candidates: Vec<MatchCandidate>,
+    /// True when MusicBrainz did not answer, so `not_found` says nothing about the album. Ask
+    /// again later. Only happens in a batch; `/v1/match` answers 500 instead.
+    #[serde(default)]
+    pub lookup_failed: bool,
+}
+
+impl AlbumMatch {
+    pub fn failed(album: AlbumToMatch) -> Self {
+        Self {
+            artist_name: album.artist_name,
+            album_name: album.album_name,
+            status: MatchStatus::NotFound,
+            release_group_mbid: None,
+            artist_mbid: None,
+            candidates: vec![],
+            lookup_failed: true,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
@@ -59,7 +77,7 @@ pub struct MatchCandidate {
 
 #[derive(Debug, Deserialize)]
 struct MbReleaseGroupSearchResponse {
-    #[serde(rename = "release-groups", default)]
+    #[serde(rename = "release-groups")]
     release_groups: Vec<MbReleaseGroupHit>,
 }
 
@@ -153,7 +171,6 @@ fn artist_matches(candidates: &[MatchCandidate], artist_name: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct MbArtistSearch {
-    #[serde(default)]
     artists: Vec<MbArtistHit>,
 }
 
@@ -167,42 +184,32 @@ struct MbArtistHit {
 /// The artist whose name is exactly `artist_name` (ignoring case and punctuation), if there is
 /// exactly one such artist at the top of MusicBrainz's search. Two artists with the same name
 /// are a coin flip, so those return None.
-async fn artist_by_name(base_url: &str, cache: &Cache, artist_name: &str) -> Option<Uuid> {
+async fn artist_by_name(base_url: &str, cache: &Cache, artist_name: &str) -> Result<Option<Uuid>> {
     let wanted = normalize(artist_name);
     if wanted.is_empty() {
-        return None;
+        return Ok(None);
     }
     let key = format!("liner:match:artist:v1:{wanted}");
     let hits: Vec<(Uuid, String, u8)> = cache
         .get_or_fetch(&key, || async {
-            let resp = reqwest::Client::new()
-                .get(format!("{base_url}/ws/2/artist"))
-                .query(&[
-                    (
-                        "query",
-                        format!("artist:\"{}\"", clean_title(artist_name).replace('"', ""))
-                            .as_str(),
-                    ),
-                    ("fmt", "json"),
-                    ("limit", "5"),
-                ])
-                .send()
-                .await?
-                .error_for_status()?;
-            let body: MbArtistSearch = resp.json().await?;
+            let query = format!("artist:\"{}\"", clean_title(artist_name).replace('"', ""));
+            let body: MbArtistSearch = musicbrainz::get_json(
+                &format!("{base_url}/ws/2/artist"),
+                &[("query", &query), ("fmt", "json"), ("limit", "5")],
+            )
+            .await?;
             Ok(body
                 .artists
                 .into_iter()
                 .map(|a| (a.id, a.name, a.score))
                 .collect())
         })
-        .await
-        .unwrap_or_default();
+        .await?;
     let mut exact = hits
         .iter()
         .filter(|(_, name, score)| *score >= 90 && normalize(name) == wanted);
-    let first = exact.next()?;
-    exact.next().is_none().then_some(first.0)
+    let first = exact.next().map(|(id, _, _)| *id);
+    Ok(first.filter(|_| exact.next().is_none()))
 }
 
 /// The first artist of a joined credit such as "vai5000， maji*", when the tag has separators
@@ -217,13 +224,14 @@ fn clean_title(title: &str) -> String {
     title.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
-/// Search MusicBrainz for a single (artist, album) pair and return ranked candidates.
+/// Search MusicBrainz for a single (artist, album) pair and return ranked candidates. Fails if
+/// any search it needed failed, so an outage never reads as "not found".
 pub async fn match_album(
     base_url: &str,
     cache: &Cache,
     artist_name: &str,
     album_name: &str,
-) -> AlbumMatch {
+) -> Result<AlbumMatch> {
     let cache_key = format!(
         "liner:match:v3:{}:{}",
         artist_name.to_lowercase().trim(),
@@ -234,8 +242,7 @@ pub async fn match_album(
         .get_or_fetch(&cache_key, || {
             fetch_candidates(base_url, artist_name, album_name)
         })
-        .await
-        .unwrap_or_default();
+        .await?;
 
     let wanted = normalize(album_name);
     let wanted_plain = normalize(&strip_edition(album_name));
@@ -259,10 +266,10 @@ pub async fn match_album(
     // The album search misses artists credited differently on their records, and albums
     // MusicBrainz lacks. If it found nobody, look for the artist by name alone.
     let by_name = if best.is_none() && !artist_matches(&candidates, artist_name) {
-        match artist_by_name(base_url, cache, artist_name).await {
+        match artist_by_name(base_url, cache, artist_name).await? {
             Some(id) => Some(id),
             None => match lead_artist(artist_name) {
-                Some(lead) => artist_by_name(base_url, cache, lead).await,
+                Some(lead) => artist_by_name(base_url, cache, lead).await?,
                 None => None,
             },
         }
@@ -278,14 +285,15 @@ pub async fn match_album(
         })
         .and_then(|c| c.artist_mbid)
         .or(by_name);
-    AlbumMatch {
+    Ok(AlbumMatch {
         artist_name: artist_name.to_string(),
         album_name: album_name.to_string(),
         release_group_mbid: best.map(|c| c.mbid.clone()),
         artist_mbid: best.and_then(|c| c.artist_mbid).or(artist),
         status,
         candidates,
-    }
+        lookup_failed: false,
+    })
 }
 
 async fn fetch_candidates(
@@ -299,14 +307,11 @@ async fn fetch_candidates(
         clean_title(artist_name).replace('"', "")
     );
 
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("{base_url}/ws/2/release-group"))
-        .query(&[("query", query.as_str()), ("fmt", "json"), ("limit", "5")])
-        .send()
-        .await?;
-
-    let body: MbReleaseGroupSearchResponse = resp.json().await?;
+    let body: MbReleaseGroupSearchResponse = musicbrainz::get_json(
+        &format!("{base_url}/ws/2/release-group"),
+        &[("query", &query), ("fmt", "json"), ("limit", "5")],
+    )
+    .await?;
 
     let candidates: Vec<MatchCandidate> = body
         .release_groups

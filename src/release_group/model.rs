@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::cache::Cache;
+use crate::{cache::Cache, musicbrainz};
 
 // --- Public response types ---
 
@@ -188,15 +188,12 @@ pub async fn get_release_group(
 }
 
 async fn fetch_release_group(base_url: &str, mbid: Uuid) -> Result<ReleaseGroupDetail> {
-    let client = reqwest::Client::new();
-
     // Step 1: Fetch release group with artist credits, releases list, and URL rels
-    let rg = client
-        .get(format!("{base_url}/ws/2/release-group/{mbid}"))
-        .query(&[("inc", "artist-credits+releases+url-rels"), ("fmt", "json")])
-        .send()
-        .await?;
-    let rg: WsReleaseGroup = crate::musicbrainz::check(rg)?.json().await?;
+    let rg: WsReleaseGroup = musicbrainz::get_json(
+        &format!("{base_url}/ws/2/release-group/{mbid}"),
+        &[("inc", "artist-credits+releases+url-rels"), ("fmt", "json")],
+    )
+    .await?;
 
     let artists: Vec<ArtistCredit> = rg
         .artist_credit
@@ -225,16 +222,14 @@ async fn fetch_release_group(base_url: &str, mbid: Uuid) -> Result<ReleaseGroupD
         .ok_or_else(|| anyhow!("No releases found for release group"))?;
 
     // Step 3: Fetch the full release with recordings, labels, and URL rels
-    let release: WsRelease = client
-        .get(format!("{base_url}/ws/2/release/{}", best_release.id))
-        .query(&[
+    let release: WsRelease = musicbrainz::get_json(
+        &format!("{base_url}/ws/2/release/{}", best_release.id),
+        &[
             ("inc", "recordings+media+labels+artist-credits+url-rels"),
             ("fmt", "json"),
-        ])
-        .send()
-        .await?
-        .json()
-        .await?;
+        ],
+    )
+    .await?;
 
     let release_links = extract_links(&release.relations);
 

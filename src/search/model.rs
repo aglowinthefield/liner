@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::cache::Cache;
+use crate::{cache::Cache, musicbrainz};
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SearchResponse {
@@ -102,14 +102,11 @@ async fn fetch_search(base_url: &str, query: &str) -> Result<SearchResponse> {
 }
 
 async fn fetch_artists(base_url: &str, query: &str) -> Result<Vec<ArtistResult>> {
-    let client = reqwest::Client::new();
-    let resp: WsArtistResponse = client
-        .get(format!("{base_url}/ws/2/artist"))
-        .query(&[("query", query), ("fmt", "json"), ("limit", "10")])
-        .send()
-        .await?
-        .json()
-        .await?;
+    let resp: WsArtistResponse = musicbrainz::get_json(
+        &format!("{base_url}/ws/2/artist"),
+        &[("query", query), ("fmt", "json"), ("limit", "10")],
+    )
+    .await?;
 
     Ok(resp
         .artists
@@ -133,14 +130,11 @@ async fn fetch_artists(base_url: &str, query: &str) -> Result<Vec<ArtistResult>>
 }
 
 async fn fetch_release_groups(base_url: &str, query: &str) -> Result<Vec<ReleaseGroupResult>> {
-    let client = reqwest::Client::new();
-    let resp: WsReleaseGroupResponse = client
-        .get(format!("{base_url}/ws/2/release-group"))
-        .query(&[("query", query), ("fmt", "json"), ("limit", "10")])
-        .send()
-        .await?
-        .json()
-        .await?;
+    let resp: WsReleaseGroupResponse = musicbrainz::get_json(
+        &format!("{base_url}/ws/2/release-group"),
+        &[("query", query), ("fmt", "json"), ("limit", "10")],
+    )
+    .await?;
 
     Ok(resp
         .release_groups

@@ -37,6 +37,12 @@ cargo test
 
 `/healthz` checks Postgres and Redis at most once a second and reports the running commit. It returns `503` when either is down.
 
+## MusicBrainz lookups
+
+liner sends at most 8 lookups at once to the MusicBrainz server from each process, and gives each one 5 seconds, including the wait for a free slot. Identical requests that arrive together share one lookup. Answers are cached in Redis.
+
+A failed lookup is never cached and never reads as "not found": the endpoint answers `500`. A batch still answers `200`, with `lookup_failed: true` on each album it could not look up, or a `null` name.
+
 ## The job queue
 
 `GET /v1/artist/{mbid}` answers from what is stored and never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv. If nothing recent is stored it queues an `enrich` job and sets `enrichment: "pending"`; the worker fetches the sources and stores bios, tags, and images, and the next request returns them with `enrichment: "complete"`. Similar-artist ranking runs through the same queue.
@@ -69,6 +75,8 @@ On the Droplet, Grafana Alloy sends these to Grafana Cloud, and `deploy/alerts.y
 ## Rate limits and API keys
 
 Anonymous clients get `RATE_LIMIT_ANON_PER_MIN` requests per minute per IP. Clients that send a valid `X-Liner-Key` header get `RATE_LIMIT_KEY_PER_MIN`, or the key's own limit. Over the limit, liner returns `429` with `Retry-After`.
+
+`/v1/match/batch` and `/v1/entities/names` count one request per item, so 100 albums use 100 of the limit. A batch bigger than the whole limit gets `400`, because waiting would not help. Requests that are refused still count.
 
 ```bash
 cargo run -- key create mu 2000   # prints the key once

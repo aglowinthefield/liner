@@ -2,6 +2,7 @@
 
 use axum::{body::Body, http::Request, Router};
 use liner::{build_router, cache::Cache, ratelimit::RateLimitConfig, AppState};
+use serde_json::{json, Value};
 use tower::ServiceExt;
 
 async fn app(anon: u32) -> Router {
@@ -100,9 +101,9 @@ async fn unknown_api_key_is_rejected() {
 async fn valid_api_key_bypasses_anonymous_limit() {
     let app = app(1).await;
     let key = format!("lk_{}", uuid::Uuid::new_v4().simple());
-    let pool = sqlx::PgPool::connect("postgres://liner:liner@localhost:5433/liner")
-        .await
-        .unwrap();
+    let db_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://liner:liner@localhost:5433/liner".into());
+    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
     sqlx::query("INSERT INTO api_keys (name, key_hash) VALUES ('test', $1)")
         .bind(liner::ratelimit::hash_key(&key))
         .execute(&pool)
@@ -117,4 +118,63 @@ async fn valid_api_key_bypasses_anonymous_limit() {
             .unwrap();
         assert_eq!(res.status(), 400);
     }
+}
+
+#[tokio::test]
+async fn a_batch_uses_one_request_per_item() {
+    let app = app(150).await;
+    let batch = |path: &str, ip: &str, items: Value| {
+        Request::post(path)
+            .header("cf-connecting-ip", ip)
+            .header("content-type", "application/json")
+            .body(Body::from(items.to_string()))
+            .unwrap()
+    };
+    // The lookups fail at once, because the test has no MusicBrainz server.
+    let album = json!({"artist_name": "a", "album_name": "b"});
+    let label = json!({"entity_type": "label", "mbid": uuid::Uuid::nil()});
+    for (path, items) in [
+        ("/v1/match/batch", json!({"albums": vec![album; 100]})),
+        ("/v1/entities/names", json!({"entities": vec![label; 100]})),
+    ] {
+        let ip = unique_ip();
+        let res = app
+            .clone()
+            .oneshot(batch(path, &ip, items.clone()))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        // 100 of the 150 are gone, so 50 single requests fit and the next one does not.
+        for expected in std::iter::repeat_n(400, 50).chain([429]) {
+            let res = app
+                .clone()
+                .oneshot(get("/v1/match?artist=&album=", &ip, None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), expected);
+        }
+
+        // A second batch does not fit in the rest of the minute.
+        let ip = unique_ip();
+        for expected in [200, 429] {
+            let res = app
+                .clone()
+                .oneshot(batch(path, &ip, items.clone()))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_batch_over_the_whole_limit_is_a_bad_request() {
+    let album = json!({"artist_name": "a", "album_name": "b"});
+    let req = Request::post("/v1/match/batch")
+        .header("cf-connecting-ip", unique_ip())
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"albums": vec![album; 100]}).to_string()))
+        .unwrap();
+    // Waiting would not help, so this is not a 429.
+    assert_eq!(app(60).await.oneshot(req).await.unwrap().status(), 400);
 }

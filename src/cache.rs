@@ -1,7 +1,9 @@
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+use crate::musicbrainz::NotFound;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
 const SEARCH_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
@@ -9,6 +11,9 @@ const SEARCH_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 #[derive(Clone)]
 pub struct Cache {
     conn: ConnectionManager,
+    /// Shares one fetch between concurrent callers of the same key. It has no capacity, so it
+    /// never holds a value after the fetch; Redis does that.
+    in_flight: moka::future::Cache<String, Arc<str>>,
 }
 
 impl Cache {
@@ -21,7 +26,10 @@ impl Cache {
             .set_max_delay(1000)
             .set_connection_timeout(Duration::from_secs(1));
         let conn = ConnectionManager::new_with_config(client, config).await?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            in_flight: moka::future::Cache::new(0),
+        })
     }
 
     pub async fn ping(&self) -> anyhow::Result<()> {
@@ -59,27 +67,35 @@ impl Cache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<T>>,
     {
-        // Try cache first, fall through on any error
-        if let Ok(Some(cached)) = self.get::<T>(key).await {
-            tracing::debug!("cache hit: {key}");
-            return Ok(cached);
+        let load = async {
+            // Try cache first, fall through on any error
+            if let Ok(Some(json)) = self.get::<T>(key).await {
+                tracing::debug!("cache hit: {key}");
+                return anyhow::Ok(json.into());
+            }
+
+            let json = serde_json::to_string(&fetch().await?)?;
+
+            // Best-effort cache write
+            if let Err(e) = self.set(key, &json, ttl).await {
+                tracing::warn!("cache write failed for {key}: {e}");
+            }
+
+            Ok(json.into())
+        };
+        match self.in_flight.try_get_with_by_ref(key, load).await {
+            Ok(json) => Ok(serde_json::from_str(&json)?),
+            // Every waiting caller gets the same error, so rebuild one each can own.
+            Err(e) if e.is::<NotFound>() => Err(NotFound.into()),
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
         }
-
-        let value = fetch().await?;
-
-        // Best-effort cache write
-        if let Err(e) = self.set(key, &value, ttl).await {
-            tracing::warn!("cache write failed for {key}: {e}");
-        }
-
-        Ok(value)
     }
 
-    /// Increments a fixed-window counter and returns the new count.
-    pub async fn incr_window(&self, key: &str, window: Duration) -> anyhow::Result<u64> {
+    /// Adds `by` to a fixed-window counter and returns the new count.
+    pub async fn incr_window(&self, key: &str, by: u64, window: Duration) -> anyhow::Result<u64> {
         let mut conn = self.conn.clone();
-        let count: u64 = conn.incr(key, 1).await?;
-        if count == 1 {
+        let count: u64 = conn.incr(key, by).await?;
+        if count == by {
             let _: () = conn.expire(key, window.as_secs() as i64).await?;
         }
         Ok(count)
@@ -97,19 +113,19 @@ impl Cache {
         conn.exists(key).await.unwrap_or(false)
     }
 
-    async fn get<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+    /// The stored JSON, if it still parses as a `T`.
+    async fn get<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<String>> {
         let mut conn = self.conn.clone();
         let raw: Option<String> = conn.get(key).await?;
-        match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-            None => Ok(None),
+        if let Some(json) = &raw {
+            serde_json::from_str::<T>(json)?;
         }
+        Ok(raw)
     }
 
-    async fn set<T: Serialize>(&self, key: &str, value: &T, ttl: Duration) -> anyhow::Result<()> {
+    async fn set(&self, key: &str, json: &str, ttl: Duration) -> anyhow::Result<()> {
         let mut conn = self.conn.clone();
-        let json = serde_json::to_string(value)?;
-        conn.set_ex::<_, _, ()>(key, &json, ttl.as_secs()).await?;
+        conn.set_ex::<_, _, ()>(key, json, ttl.as_secs()).await?;
         Ok(())
     }
 }

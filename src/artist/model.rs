@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::cache::Cache;
+use crate::{cache::Cache, musicbrainz};
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ArtistDetail {
@@ -110,26 +110,20 @@ pub async fn get_artist(base_url: &str, mbid: Uuid, cache: &Cache) -> Result<Art
 }
 
 async fn fetch_artist(base_url: &str, mbid: Uuid) -> Result<ArtistDetail> {
-    let client = reqwest::Client::new();
+    let id = mbid.to_string();
+    let artist_url = format!("{base_url}/ws/2/artist/{mbid}");
+    let rg_browse_url = format!("{base_url}/ws/2/release-group");
+    let rg_browse_query = [("artist", id.as_str()), ("fmt", "json"), ("limit", "100")];
 
     // Fetch artist details and release groups in parallel
-    let (artist_resp, rg_resp) = tokio::join!(
-        client
-            .get(format!("{base_url}/ws/2/artist/{mbid}"))
-            .query(&[("inc", "url-rels"), ("fmt", "json")])
-            .send(),
-        client
-            .get(format!("{base_url}/ws/2/release-group"))
-            .query(&[
-                ("artist", &mbid.to_string()),
-                ("fmt", &"json".to_string()),
-                ("limit", &"100".to_string()),
-            ])
-            .send(),
+    let (artist, rg_browse) = tokio::join!(
+        musicbrainz::get_json::<WsArtistLookup>(
+            &artist_url,
+            &[("inc", "url-rels"), ("fmt", "json")]
+        ),
+        musicbrainz::get_json::<WsReleaseGroupBrowse>(&rg_browse_url, &rg_browse_query),
     );
-
-    let artist: WsArtistLookup = crate::musicbrainz::check(artist_resp?)?.json().await?;
-    let rg_browse: WsReleaseGroupBrowse = crate::musicbrainz::check(rg_resp?)?.json().await?;
+    let (artist, rg_browse) = (artist?, rg_browse?);
 
     let (begin_date, end_date) = match artist.life_span {
         Some(ls) => (ls.begin, ls.end),

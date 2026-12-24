@@ -1,31 +1,77 @@
+use std::{sync::LazyLock, time::Duration};
+
+use anyhow::Context;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::cache::Cache;
+
+/// Longest a lookup may take, including the wait for one of the [`MAX_LOOKUPS`] slots.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most lookups this process sends to MusicBrainz at once.
+const MAX_LOOKUPS: usize = 8;
+
+static SLOTS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(crate::sources::USER_AGENT)
+        .build()
+        .expect("reqwest client")
+});
+
+/// Every MusicBrainz request goes through here, so the timeout and the limit cover them all.
+/// Fails with [`NotFound`] on a 404 and with a plain error on any other error status.
+pub async fn get_json<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> anyhow::Result<T> {
+    let lookup = async {
+        let _slot = SLOTS.acquire().await?;
+        let resp = CLIENT.get(url).query(query).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(NotFound.into());
+        }
+        Ok(resp.error_for_status()?.json().await?)
+    };
+    tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+        .await
+        .with_context(|| format!("no answer within {}s: {url}", LOOKUP_TIMEOUT.as_secs()))?
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct EntityInfo {
     pub name: String,
     pub artist_name: String,
 }
 
 /// Look up the name/title and artist of a MusicBrainz entity by type and MBID.
-pub async fn lookup_entity(base_url: &str, entity_type: &str, mbid: Uuid) -> Option<EntityInfo> {
-    let mb_type = match entity_type {
-        "release_group" => "release-group",
-        other => other,
-    };
+pub async fn lookup_entity(
+    base_url: &str,
+    cache: &Cache,
+    entity_type: &str,
+    mbid: Uuid,
+) -> anyhow::Result<EntityInfo> {
+    cache
+        .get_or_fetch(&format!("liner:name:{entity_type}:{mbid}"), || {
+            fetch_entity(base_url, entity_type, mbid)
+        })
+        .await
+}
 
-    let inc = match entity_type {
-        "release_group" => "?inc=artist-credits&fmt=json",
-        _ => "?fmt=json",
+async fn fetch_entity(base_url: &str, entity_type: &str, mbid: Uuid) -> anyhow::Result<EntityInfo> {
+    let (mb_type, query): (_, &[_]) = match entity_type {
+        "release_group" => (
+            "release-group",
+            &[("inc", "artist-credits"), ("fmt", "json")],
+        ),
+        other => (other, &[("fmt", "json")]),
     };
-
-    let url = format!("{base_url}/ws/2/{mb_type}/{mbid}{inc}");
-    let resp = reqwest::get(&url).await.ok()?;
-    let json: serde_json::Value = resp.json().await.ok()?;
+    let json: serde_json::Value =
+        get_json(&format!("{base_url}/ws/2/{mb_type}/{mbid}"), query).await?;
 
     let name = json
         .get("title")
         .or_else(|| json.get("name"))
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
+        .context("MusicBrainz answered without a name")?
         .to_string();
 
     let artist_name = json
@@ -50,14 +96,7 @@ pub async fn lookup_entity(base_url: &str, entity_type: &str, mbid: Uuid) -> Opt
         })
         .unwrap_or_default();
 
-    Some(EntityInfo { name, artist_name })
-}
-
-/// Look up just the name/title of a MusicBrainz entity by type and MBID.
-pub async fn lookup_entity_name(base_url: &str, entity_type: &str, mbid: Uuid) -> Option<String> {
-    lookup_entity(base_url, entity_type, mbid)
-        .await
-        .map(|info| info.name)
+    Ok(EntityInfo { name, artist_name })
 }
 
 /// MusicBrainz has no entity with the requested MBID.
@@ -71,14 +110,6 @@ impl std::fmt::Display for NotFound {
 }
 
 impl std::error::Error for NotFound {}
-
-/// Maps a 404 to [`NotFound`] and any other error status to a plain error.
-pub fn check(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(NotFound.into());
-    }
-    Ok(resp.error_for_status()?)
-}
 
 /// Builds the response for a failed entity fetch: 404 for [`NotFound`], 500 otherwise.
 pub fn error_response(e: &anyhow::Error, what: &str) -> axum::response::Response {

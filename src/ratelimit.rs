@@ -2,7 +2,7 @@
 //!
 //! Requests with a valid `X-Liner-Key` header count against that key's limit.
 //! Everything else counts against the client IP at the anonymous limit.
-//! If Redis or Postgres fails, the request is let through.
+//! A batch counts once per item. If Redis or Postgres fails, the request is let through.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -51,7 +51,63 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-async fn key_limit(state: &AppState, key: &str) -> Option<(String, u32)> {
+/// Whose limit a request counts against. The middleware charges one request and passes this to
+/// handlers as an extension, so batch handlers can charge the rest with [`charge_batch`].
+#[derive(Clone)]
+pub struct Caller {
+    subject: String,
+    limit: u32,
+}
+
+/// Counts `cost` requests against the caller's current minute. Returns the 429 to send if that
+/// goes over the limit. Refused requests count too.
+async fn charge(state: &AppState, caller: &Caller, cost: u64) -> Option<Response> {
+    let now = chrono::Utc::now().timestamp();
+    let redis_key = format!("liner:rl:{}:{}", caller.subject, now / 60);
+    match state.cache.incr_window(&redis_key, cost, WINDOW).await {
+        Ok(count) if count > u64::from(caller.limit) => {
+            let retry = 60 - now % 60;
+            let mut res = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "rate limit exceeded" })),
+            )
+                .into_response();
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, retry.to_string().parse().unwrap());
+            Some(res)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!("rate limit check failed, allowing request: {e}");
+            None
+        }
+    }
+}
+
+/// Charges a batch for every item after the first, which the middleware already counted.
+/// Returns the response to send if the caller can't afford the batch.
+pub async fn charge_batch(state: &AppState, caller: &Caller, items: usize) -> Option<Response> {
+    // Waiting never helps a batch bigger than the limit, so don't answer 429.
+    if items > caller.limit as usize {
+        let error = format!(
+            "{items} items is over your limit of {} a minute; send a smaller batch",
+            caller.limit
+        );
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response(),
+        );
+    }
+    match items as u64 {
+        0 | 1 => None,
+        n => charge(state, caller, n - 1).await,
+    }
+}
+
+async fn key_limit(state: &AppState, key: &str) -> Option<Caller> {
     let row: Option<(i64, Option<i32>)> = sqlx::query_as(
         "SELECT id, rate_limit_per_min FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
     )
@@ -61,15 +117,13 @@ async fn key_limit(state: &AppState, key: &str) -> Option<(String, u32)> {
     .map_err(|e| tracing::warn!("api key lookup failed: {e}"))
     .ok()
     .flatten();
-    row.map(|(id, limit)| {
-        (
-            format!("key:{id}"),
-            limit.map(|l| l as u32).unwrap_or(state.rate.key_per_min),
-        )
+    row.map(|(id, limit)| Caller {
+        subject: format!("key:{id}"),
+        limit: limit.map(|l| l as u32).unwrap_or(state.rate.key_per_min),
     })
 }
 
-pub async fn middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn middleware(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if path == "/healthz" {
         return next.run(req).await;
@@ -80,7 +134,7 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
         .get(KEY_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let (subject, limit) = match supplied_key {
+    let caller = match supplied_key {
         Some(key) => match key_limit(&state, &key).await {
             Some(found) => found,
             None => {
@@ -97,28 +151,16 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|c| c.0);
             let ip = client_ip(req.headers(), peer, state.rate.trust_proxy);
-            (format!("ip:{ip}"), state.rate.anon_per_min)
+            Caller {
+                subject: format!("ip:{ip}"),
+                limit: state.rate.anon_per_min,
+            }
         }
     };
 
-    let minute = chrono::Utc::now().timestamp() / 60;
-    let redis_key = format!("liner:rl:{subject}:{minute}");
-    match state.cache.incr_window(&redis_key, WINDOW).await {
-        Ok(count) if count > u64::from(limit) => {
-            let retry = 60 - chrono::Utc::now().timestamp() % 60;
-            let mut res = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({ "error": "rate limit exceeded" })),
-            )
-                .into_response();
-            res.headers_mut()
-                .insert(header::RETRY_AFTER, retry.to_string().parse().unwrap());
-            res
-        }
-        Ok(_) => next.run(req).await,
-        Err(e) => {
-            tracing::warn!("rate limit check failed, allowing request: {e}");
-            next.run(req).await
-        }
+    if let Some(refusal) = charge(&state, &caller, 1).await {
+        return refusal;
     }
+    req.extensions_mut().insert(caller);
+    next.run(req).await
 }

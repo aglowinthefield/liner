@@ -2,14 +2,14 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
 use super::model::{self, AlbumMatch, MatchRequest, MatchResponse};
-use crate::AppState;
+use crate::{musicbrainz, ratelimit, AppState};
 
 const MAX_BATCH: usize = 100;
 
@@ -25,6 +25,7 @@ pub struct MatchParams {
     responses(
         (status = 200, description = "Ranked release group candidates", body = AlbumMatch),
         (status = 400, description = "Empty artist or album"),
+        (status = 500, description = "MusicBrainz did not answer. Ask again later."),
     ),
     tag = "match"
 )]
@@ -39,14 +40,17 @@ pub async fn match_album(
         )
             .into_response();
     }
-    let m = model::match_album(
+    match model::match_album(
         &state.mb_api_url,
         &state.cache,
         &params.artist,
         &params.album,
     )
-    .await;
-    (StatusCode::OK, Json(m)).into_response()
+    .await
+    {
+        Ok(m) => (StatusCode::OK, Json(m)).into_response(),
+        Err(e) => musicbrainz::error_response(&e, "match"),
+    }
 }
 
 #[utoipa::path(
@@ -54,12 +58,14 @@ pub async fn match_album(
     request_body = MatchRequest,
     responses(
         (status = 200, description = "One match per requested album", body = MatchResponse),
-        (status = 400, description = "Too many albums"),
+        (status = 400, description = "Too many albums, or more than the caller's limit per minute"),
+        (status = 429, description = "Rate limit exceeded. Each album counts as one request."),
     ),
     tag = "match"
 )]
 pub async fn match_batch(
     State(state): State<AppState>,
+    Extension(caller): Extension<ratelimit::Caller>,
     Json(body): Json<MatchRequest>,
 ) -> impl IntoResponse {
     if body.albums.len() > MAX_BATCH {
@@ -69,12 +75,20 @@ pub async fn match_batch(
         )
             .into_response();
     }
+    if let Some(refusal) = ratelimit::charge_batch(&state, &caller, body.albums.len()).await {
+        return refusal;
+    }
     let matches = stream::iter(body.albums)
         .map(|album| {
             let mb_url = state.mb_api_url.clone();
             let cache = state.cache.clone();
             async move {
-                model::match_album(&mb_url, &cache, &album.artist_name, &album.album_name).await
+                model::match_album(&mb_url, &cache, &album.artist_name, &album.album_name)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("matching one album of a batch failed: {e:#}");
+                        AlbumMatch::failed(album)
+                    })
             }
         })
         .buffered(10)
