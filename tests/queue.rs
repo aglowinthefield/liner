@@ -82,11 +82,11 @@ async fn rate_limit_pauses_the_source_without_using_attempts() {
     };
 
     let mbid = Uuid::new_v4();
-    jobs::request(&pool, jobs::KIND_ENRICH, mbid, false)
+    jobs::request(&pool, jobs::KIND_ENRICH, mbid, false, false)
         .await
         .unwrap();
     let other = Uuid::new_v4();
-    jobs::request(&pool, jobs::KIND_ENRICH, other, false)
+    jobs::request(&pool, jobs::KIND_ENRICH, other, false, false)
         .await
         .unwrap();
 

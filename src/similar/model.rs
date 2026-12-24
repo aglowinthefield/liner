@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::Result;
 use serde::Serialize;
@@ -23,7 +26,7 @@ pub enum SimilarStatus {
     /// Ranked by the LLM, with a `kind` and `reason` for each artist.
     Ready,
     /// Merged from ListenBrainz and Last.fm, not ranked by the LLM. Only requests with an API
-    /// key start a ranking.
+    /// key start a ranking. Also the final answer if the LLM picks none of the candidates.
     Candidates,
     /// Nothing yet. A job is running, so ask again in a few seconds.
     Pending,
@@ -170,8 +173,8 @@ pub fn unranked_status(progress: Progress, has_candidates: bool) -> SimilarStatu
 
 /// Queues a similar-artists job if one is due. Both `/similar` and `/graph` ask through here.
 pub async fn request(state: &AppState, mbid: Uuid, may_rank: bool) -> Result<Progress> {
-    let may_rank = may_rank && state.llm.is_some();
-    jobs::request(&state.pool, jobs::KIND_SIMILAR, mbid, may_rank).await
+    let can_rank = state.llm.is_some();
+    jobs::request(&state.pool, jobs::KIND_SIMILAR, mbid, can_rank, may_rank).await
 }
 
 /// Whether a caller with an API key asked for the artist and there is something new to rank.
@@ -234,17 +237,21 @@ type Found = (Uuid, String, f64);
 
 /// Asks the sources whose stored candidates are old or missing, and stores what they return.
 async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Option<MissingSources>> {
-    let stored: HashMap<String, bool> = sqlx::query_as::<_, (String, bool)>(
-        "SELECT source, bool_or(fetched_at > now() - make_interval(secs => $2))
+    let stored: Vec<(String, bool, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT source, bool_or(fetched_at > now() - make_interval(secs => $2)), array_agg(to_mbid)
          FROM similar_candidates WHERE from_mbid = $1 GROUP BY source",
     )
     .bind(mbid)
     .bind(CANDIDATES_MAX_AGE.as_secs_f64())
     .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .collect();
-    let is_fresh = |source: &str| stored.get(source).copied().unwrap_or(false);
+    .await?;
+    let stored: HashMap<&str, (bool, HashSet<Uuid>)> = stored
+        .iter()
+        .map(|(source, fresh, artists)| {
+            (source.as_str(), (*fresh, artists.iter().copied().collect()))
+        })
+        .collect();
+    let is_fresh = |source: &str| stored.get(source).is_some_and(|(fresh, _)| *fresh);
 
     let listenbrainz = async {
         if is_fresh("listenbrainz") {
@@ -282,12 +289,16 @@ async fn collect_candidates(state: &AppState, mbid: Uuid) -> Result<Option<Missi
             None => {}
         }
     }
-    let answered = !sets.is_empty() || stored.values().any(|fresh| *fresh);
+    let answered = !sets.is_empty() || stored.values().any(|(fresh, _)| *fresh);
     let missing = sources::settle(answered, failures)?;
-    // Only a source that had no candidates before makes a new ranking worth paying for.
-    let new_candidates = sets
-        .iter()
-        .any(|(source, found)| !found.is_empty() && !stored.contains_key(*source));
+    // Other artists are worth paying for a new ranking. New scores, or none left, are not.
+    let new_candidates = sets.iter().any(|(source, found)| {
+        let artists: HashSet<Uuid> = found.iter().map(|(to, _, _)| *to).collect();
+        !artists.is_empty()
+            && stored
+                .get(source)
+                .is_none_or(|(_, before)| *before != artists)
+    });
     let has_candidates = sets.iter().any(|(_, found)| !found.is_empty())
         || stored
             .keys()

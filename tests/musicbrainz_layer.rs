@@ -50,6 +50,9 @@ async fn fake_mb() -> String {
                         {"id": ARTIST, "name": "Credited Differently", "score": 100},
                         {"id": RG, "name": "Credited Differently Choir", "score": 70},
                     ]}))
+                } else if query.contains("AC/DC") {
+                    let name = query.split('"').nth(1);
+                    Json(json!({"artists": [{"id": ARTIST, "name": name, "score": 100}]}))
                 } else {
                     Json(json!({"artists": []}))
                 }
@@ -163,6 +166,25 @@ async fn match_falls_back_to_the_artist_name() {
     assert!(body["artist_mbid"].is_null());
     let (_, body) = call(router(&db).await, get("Nobody")).await;
     assert!(body["artist_mbid"].is_null());
+}
+
+/// MusicBrainz finds one and not the other, although both compare equal to its answer.
+#[tokio::test]
+async fn match_keeps_artist_searches_with_other_punctuation_apart() {
+    let db = Database::new().await;
+    let app = router(&db).await;
+    // Unique, because Redis keeps answers between runs.
+    let id = uuid::Uuid::new_v4().simple();
+    let ask = |artist: String| {
+        let uri = format!("/v1/match?artist={artist}&album=Missing%20Album");
+        call(app.clone(), Request::get(uri).body(Body::empty()).unwrap())
+    };
+    let ((_, slash), (_, space)) = tokio::join!(
+        ask(format!("AC%2FDC%20{id}")),
+        ask(format!("AC%20DC%20{id}"))
+    );
+    assert_eq!(slash["artist_mbid"], ARTIST);
+    assert!(space["artist_mbid"].is_null());
 }
 
 #[tokio::test]

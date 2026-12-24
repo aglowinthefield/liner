@@ -188,7 +188,9 @@ pub async fn rerank(
         )
         .await?;
     let edges = validate(&reply, &candidates);
-    if edges.is_empty() {
+    // The prompt lets the model drop every candidate, so an empty list is a finished ranking.
+    let picked_none = reply["similar"].as_array().is_some_and(Vec::is_empty);
+    if edges.is_empty() && !picked_none {
         return Err(Described("llm returned no usable picks".into()).into());
     }
 

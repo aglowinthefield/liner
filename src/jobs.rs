@@ -53,12 +53,17 @@ struct Scheduled {
 /// Queues a job for the artist if its sources may be asked again, or if there is something new
 /// to rank and a caller with `may_rank` asked for it. Every request for an artist comes through
 /// here, and `artist_schedule` alone decides, so this holds without Redis.
+///
+/// Without `can_rank` there is no LLM, so nothing is queued to rank. A ranking that a caller
+/// already asked for stays due until there is one.
 pub async fn request(
     pool: &PgPool,
     kind: &str,
     mbid: Uuid,
+    can_rank: bool,
     may_rank: bool,
 ) -> anyhow::Result<Progress> {
+    let may_rank = can_rank && may_rank;
     let now: Scheduled = sqlx::query_as(
         "SELECT EXTRACT(EPOCH FROM now() - s.finished_at)::float8 AS finished_age_secs,
                 j.id IS NOT NULL AS active,
@@ -74,35 +79,37 @@ pub async fn request(
     .bind(mbid)
     .fetch_one(pool)
     .await?;
-    let mut progress = Progress {
-        finished_age_secs: now.finished_age_secs,
-        active: now.active,
-    };
     let changes_something = if now.active {
         may_rank && !now.rank_requested
     } else {
-        now.sources_due || (now.rank_due && (may_rank || now.rank_requested))
+        now.sources_due || (can_rank && now.rank_due && (may_rank || now.rank_requested))
     };
     if !changes_something {
-        return Ok(progress);
+        return Ok(Progress {
+            finished_age_secs: now.finished_age_secs,
+            active: now.active,
+        });
     }
 
     // The upsert locks the row, and so does `complete`. Either a running job sees this rank
-    // request before it finishes, or this sees that the job finished and queues another.
+    // request before it finishes, or this sees that the job finished and queues another. A job
+    // may have come and gone since the first query, so the progress is read again here.
     let mut tx = pool.begin().await?;
-    let due: bool = sqlx::query_scalar(
+    let (due, finished_age_secs): (bool, Option<f64>) = sqlx::query_as(
         "INSERT INTO artist_schedule AS s (kind, mbid, rank_requested) VALUES ($1, $2, $3)
          ON CONFLICT (kind, mbid) DO UPDATE
          SET rank_requested = s.rank_requested OR EXCLUDED.rank_requested
          RETURNING s.next_at <= clock_timestamp()
-                OR (s.rank_requested AND coalesce(s.rank_at <= clock_timestamp(), false))",
+                OR ($4 AND s.rank_requested AND coalesce(s.rank_at <= clock_timestamp(), false)),
+                EXTRACT(EPOCH FROM clock_timestamp() - s.finished_at)::float8",
     )
     .bind(kind)
     .bind(mbid)
     .bind(may_rank)
+    .bind(can_rank)
     .fetch_one(&mut *tx)
     .await?;
-    if due {
+    let active = if due {
         sqlx::query(
             "INSERT INTO jobs (kind, mbid) VALUES ($1, $2)
              ON CONFLICT (kind, mbid) WHERE status IN ('pending', 'running') DO NOTHING",
@@ -111,10 +118,22 @@ pub async fn request(
         .bind(mbid)
         .execute(&mut *tx)
         .await?;
-        progress.active = true;
-    }
+        true
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM jobs WHERE kind = $1 AND mbid = $2
+                            AND status IN ('pending', 'running'))",
+        )
+        .bind(kind)
+        .bind(mbid)
+        .fetch_one(&mut *tx)
+        .await?
+    };
     tx.commit().await?;
-    Ok(progress)
+    Ok(Progress {
+        finished_age_secs,
+        active,
+    })
 }
 
 /// Whether a job may ask the artist's sources. A job can also be queued only to rank.

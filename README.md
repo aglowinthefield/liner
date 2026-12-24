@@ -57,9 +57,11 @@ A source that fails does not hold up the others. The job stores what the other s
 | refuses the key (`401`, `403`, or a Last.fm key error) | 1 hour, or until the worker restarts | 6 hours |
 | fails in another way | no pause | 15 minutes |
 
+An artist has one retry time for all its sources. If one refuses and another fails, the artist asks both again after 15 minutes, and the worker still skips the one that refused until its hour is over.
+
 If no source answers, the job runs again. After a `429` it waits without using an attempt. After other failures it retries twice more with a growing delay, then stays `failed` for an hour. If every source refuses, the job is done. Finished jobs are pruned after a week.
 
-The table `artist_schedule` holds when each artist's sources may be asked again and whether a new ranking is due. It is never pruned and does not depend on Redis. If the LLM fails or its daily cap runs out, the ranking stays due.
+The table `artist_schedule` holds when each artist's sources may be asked again and whether a new ranking is due. It is never pruned and does not depend on Redis. If the LLM fails, is turned off, or reaches its daily cap, the ranking stays due. If it picks none of the candidates, the ranking is done, and answers keep the unranked `candidates`. liner asks the sources for similar artists again after a week, and if one returns other artists than before, a request with an API key can have the artist ranked again.
 
 Logs and `jobs.last_error` hold liner's own short descriptions, such as `lastfm answered HTTP 502`. They never quote a source's answer or a request URL, because both can hold an API key.
 

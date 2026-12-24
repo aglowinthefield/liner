@@ -95,7 +95,7 @@ pub async fn lookup(state: &AppState, mbid: Uuid) -> (Enrichment, EnrichmentStat
 }
 
 async fn status(state: &AppState, mbid: Uuid) -> anyhow::Result<EnrichmentStatus> {
-    let progress = jobs::request(&state.pool, jobs::KIND_ENRICH, mbid, false).await?;
+    let progress = jobs::request(&state.pool, jobs::KIND_ENRICH, mbid, false, false).await?;
     // An artist that was complete stays complete while another job looks for what was missing.
     let complete = progress
         .finished_age_secs

@@ -24,6 +24,7 @@ use liner::{
     jobs,
     llm::Llm,
     ratelimit::RateLimitConfig,
+    similar,
     sources::{fanart::Fanart, lastfm::Lastfm, listenbrainz::ListenBrainz, wikipedia::Wikipedia},
     worker, AppState,
 };
@@ -371,7 +372,7 @@ async fn stored_errors_hold_no_keys_or_query_strings() {
     // MusicBrainz has no key, but its URLs have query strings.
     state.mb_api_url = breaks;
     let id = Uuid::new_v4();
-    jobs::request(&state.pool, "enrich", id, false)
+    jobs::request(&state.pool, "enrich", id, false, false)
         .await
         .unwrap();
     assert!(worker::run_one(&state).await.unwrap());
@@ -556,6 +557,200 @@ async fn a_recovered_source_is_ranked_the_day_after_the_cap_ran_out() {
         json!(["lastfm", "listenbrainz"])
     );
     assert_eq!(liner.llm_calls(), 2);
+}
+
+/// Lets the artist's stored candidates and its retry come due.
+async fn expire_candidates(state: &AppState, id: Uuid) {
+    sqlx::query(
+        "UPDATE similar_candidates SET fetched_at = fetched_at - interval '8 days'
+         WHERE from_mbid = $1",
+    )
+    .bind(id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    make_retry_due(state, id).await;
+}
+
+#[tokio::test]
+async fn a_ranking_that_picks_nobody_is_finished() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    let (llm, llm_calls) = always(|| {
+        Json(json!({"choices": [{"message": {"content": "{\"similar\": []}"}}]})).into_response()
+    })
+    .await;
+    let picks_nobody = Some(Llm::new(&llm, LLM_KEY, "test-model", 1000));
+    let picks_b = std::mem::replace(&mut liner.state.llm, picks_nobody.clone());
+
+    let id = Uuid::new_v4();
+    assert_eq!(liner.rank(id).await["status"], "candidates");
+    // Neither a retry nor another request pays again.
+    sqlx::query("UPDATE jobs SET run_after = now()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    get_json_with_key(&liner.state, &format!("/v1/artist/{id}/similar")).await;
+    assert!(!worker::run_one(&liner.state).await.unwrap());
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+
+    // It replaces an older ranking.
+    liner.state.llm = picks_b;
+    let id = Uuid::new_v4();
+    assert_eq!(liner.rank(id).await["status"], "ready");
+    liner.state.llm = picks_nobody;
+    liner.state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    make_retry_due(&liner.state, id).await;
+    assert_eq!(liner.rank(id).await["status"], "candidates");
+}
+
+#[tokio::test]
+async fn picks_that_are_all_unusable_are_still_an_error() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    let (llm, _) = always(|| {
+        let invented = json!({"similar": [{"mbid": Uuid::new_v4(), "score": 1, "kind": "sound", "reason": ""}]});
+        Json(json!({"choices": [{"message": {"content": invented.to_string()}}]})).into_response()
+    })
+    .await;
+    liner.state.llm = Some(Llm::new(&llm, LLM_KEY, "test-model", 1000));
+    let id = Uuid::new_v4();
+    liner.rank(id).await;
+    let error = last_error(&liner.state, id).await.unwrap();
+    assert!(error.contains("no usable picks"), "{error}");
+}
+
+#[tokio::test]
+async fn a_recovered_source_is_ranked_again_only_if_its_artists_changed() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    let refusing = liner.state.lastfm.clone();
+    liner.state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    let id = Uuid::new_v4();
+    liner.rank(id).await;
+    assert_eq!(liner.llm_calls(), 1);
+
+    let (changed, _) = always(|| {
+        Json(json!({"similarartists": {"artist": [
+            {"name": "Band C", "mbid": "c0000000-0000-4000-8000-000000000001", "match": "0.9"}]}}))
+        .into_response()
+    })
+    .await;
+    for (recovered, calls) in [(working_lastfm().await, 1), (changed, 2)] {
+        expire_candidates(&liner.state, id).await;
+        liner.state.lastfm = refusing.clone();
+        liner.rank(id).await;
+        liner.state.lastfm = Some(Lastfm::new(&recovered, LASTFM_KEY));
+        make_retry_due(&liner.state, id).await;
+        liner.rank(id).await;
+        assert_eq!(liner.llm_calls(), calls);
+    }
+}
+
+#[tokio::test]
+async fn changed_candidates_are_ranked_again_only_for_a_new_request_with_a_key() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    let id = Uuid::new_v4();
+    let uri = format!("/v1/artist/{id}/similar");
+    get_json_with_key(&liner.state, &uri).await;
+    let job = jobs::claim(&db.pool, &[]).await.unwrap().unwrap();
+    similar::run_job(&liner.state, id).await.unwrap();
+    // The ranking is stored, so asking now, before the job is marked done, must leave no request.
+    get_json_with_key(&liner.state, &uri).await;
+    jobs::complete(&db.pool, &job, None, true).await.unwrap();
+    get_json_with_key(&liner.state, &uri).await;
+    assert_eq!(liner.llm_calls(), 1);
+
+    // A week later, a request without a key has the sources asked, and they changed.
+    let (changed, _) = always(|| {
+        Json(json!([
+            {"artist_mbid": B, "name": "Band B", "score": 100},
+            {"artist_mbid": "c0000000-0000-4000-8000-000000000001", "name": "Band C", "score": 90}]))
+        .into_response()
+    })
+    .await;
+    liner.state.listenbrainz = ListenBrainz::new(&changed);
+    expire_candidates(&liner.state, id).await;
+    get_json(&liner.state, &uri).await;
+    assert!(worker::run_one(&liner.state).await.unwrap());
+    get_json(&liner.state, &uri).await;
+    assert!(!worker::run_one(&liner.state).await.unwrap());
+    assert_eq!(liner.llm_calls(), 1);
+
+    liner.rank(id).await;
+    assert_eq!(liner.llm_calls(), 2);
+}
+
+#[tokio::test]
+async fn a_requested_ranking_waits_without_jobs_while_the_llm_is_off() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 0).await;
+    let id = Uuid::new_v4();
+    assert_eq!(liner.rank(id).await["status"], "candidates");
+    // The cap of 0 moved the ranking to tomorrow, and now it is tomorrow.
+    sqlx::query("UPDATE artist_schedule SET rank_at = now()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let uri = format!("/v1/artist/{id}/similar");
+    let no_llm = AppState {
+        llm: None,
+        ..liner.state.clone()
+    };
+    get_json(&no_llm, &uri).await;
+    get_json_with_key(&no_llm, &uri).await;
+    assert!(!worker::run_one(&no_llm).await.unwrap());
+    assert_eq!(count_jobs(&no_llm, id).await, 1);
+
+    // Once there is an LLM again, any request leads to the ranking.
+    liner.state = Ranking::new(&db.pool, 1000).await.state;
+    get_json(&liner.state, &uri).await;
+    assert!(worker::run_one(&liner.state).await.unwrap());
+    assert_eq!(get_json(&liner.state, &uri).await.1["status"], "ready");
+}
+
+/// The job of another request comes, and here even goes, between this request's first look at the
+/// artist and its attempt to queue a job.
+#[tokio::test]
+async fn a_request_that_loses_a_race_reports_the_other_requests_job() {
+    let db = Database::new().await;
+    let state = state(&db.pool).await;
+    for (job_status, finished, expected) in [
+        ("done", "now()", "complete"),
+        ("running", "NULL", "pending"),
+    ] {
+        let id = Uuid::new_v4();
+        let mut other = db.pool.begin().await.unwrap();
+        for sql in [
+            format!(
+                "INSERT INTO jobs (kind, mbid, status) VALUES ('enrich', '{id}', '{job_status}')"
+            ),
+            format!(
+                "INSERT INTO artist_schedule (kind, mbid, finished_at, next_at)
+                 VALUES ('enrich', '{id}', {finished}, now() + interval '30 days')"
+            ),
+        ] {
+            sqlx::query(&sql).execute(&mut *other).await.unwrap();
+        }
+        // This request can't see those rows yet, and then waits for them.
+        let uri = format!("/v1/artist/{id}");
+        let commit_once_it_waits = async {
+            let waits = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock')";
+            while !sqlx::query_scalar::<_, bool>(waits)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            other.commit().await.unwrap();
+        };
+        let ((_, body), ()) = tokio::join!(get_json(&state, &uri), commit_once_it_waits);
+        assert_eq!(body["enrichment"], expected);
+    }
 }
 
 #[tokio::test]

@@ -189,10 +189,11 @@ async fn artist_by_name(base_url: &str, cache: &Cache, artist_name: &str) -> Res
     if wanted.is_empty() {
         return Ok(None);
     }
-    let key = format!("liner:match:artist:v2:{wanted}");
+    // MusicBrainz can answer "AC/DC" and "AC DC" differently, so each query has its own key.
+    let query = format!("artist:\"{}\"", clean_title(artist_name).replace('"', ""));
+    let key = format!("liner:match:artist:v3:{query}");
     let hits: Vec<(Uuid, String, u8)> = cache
         .get_or_fetch(&key, || async {
-            let query = format!("artist:\"{}\"", clean_title(artist_name).replace('"', ""));
             let body: MbArtistSearch = musicbrainz::get_json(
                 &format!("{base_url}/ws/2/artist"),
                 &[("query", &query), ("fmt", "json"), ("limit", "5")],
