@@ -1,13 +1,12 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
     response::IntoResponse,
     Json,
 };
 use uuid::Uuid;
 
 use super::model;
-use crate::AppState;
+use crate::{edge_cache, AppState};
 
 #[utoipa::path(
     get, path = "/v1/label/{mbid}",
@@ -21,7 +20,7 @@ use crate::AppState;
 )]
 pub async fn get_label(State(state): State<AppState>, Path(mbid): Path<Uuid>) -> impl IntoResponse {
     match model::get_label(&state.mb_api_url, mbid, &state.cache).await {
-        Ok(label) => (StatusCode::OK, Json(serde_json::json!(label))).into_response(),
+        Ok(label) => edge_cache::complete_if(true, Json(label)),
         Err(e) => crate::musicbrainz::error_response(&e, "label"),
     }
 }

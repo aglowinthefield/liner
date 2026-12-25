@@ -3,9 +3,12 @@
 
 mod common;
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use axum::{
@@ -16,20 +19,23 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use common::{redis_url, Database, RedisProxy};
+use common::{assert_redis_keeps, redis_url, Database, RedisProxy};
 use http_body_util::BodyExt;
 use liner::{
     build_router,
     cache::Cache,
-    jobs,
+    jobs, lastfm_cap,
     llm::Llm,
     ratelimit::RateLimitConfig,
     similar,
-    sources::{fanart::Fanart, lastfm::Lastfm, listenbrainz::ListenBrainz, wikipedia::Wikipedia},
+    sources::{
+        coverart::CoverArt, fanart::Fanart, lastfm::Lastfm, listenbrainz::ListenBrainz,
+        wikipedia::Wikipedia,
+    },
     worker, AppState,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -81,7 +87,14 @@ async fn fake_mb() -> String {
                         "relations": [{"type": "wikidata", "url": {"resource": "https://www.wikidata.org/wiki/Q42"}}]}))
                 }),
             )
-            .route("/ws/2/release-group", get(|| async { Json(json!({"release-groups": []})) })),
+            .route("/ws/2/release-group", get(|| async { Json(json!({"release-groups": []})) }))
+            .route(
+                "/ws/2/release-group/{id}",
+                get(|Path(id): Path<String>| async move {
+                    Json(json!({"id": id, "title": "Album", "releases": [{"id": B}]}))
+                }),
+            )
+            .route("/ws/2/release/{id}", get(|| async { Json(json!({"id": B})) })),
     )
     .await
 }
@@ -148,13 +161,18 @@ async fn get_json(state: &AppState, uri: &str) -> (u16, Value) {
 
 /// Like [`get_json`], from a caller who may have the LLM rank artists.
 async fn get_json_with_key(state: &AppState, uri: &str) -> (u16, Value) {
+    send(state, with_new_key(state, uri).await).await
+}
+
+/// A request with a valid API key.
+async fn with_new_key(state: &AppState, uri: &str) -> axum::http::request::Builder {
     let key = format!("lk_{}", Uuid::new_v4().simple());
     sqlx::query("INSERT INTO api_keys (name, key_hash) VALUES ('test', $1)")
         .bind(liner::ratelimit::hash_key(&key))
         .execute(&state.pool)
         .await
         .unwrap();
-    send(state, Request::get(uri).header("x-liner-key", key)).await
+    Request::get(uri).header("x-liner-key", key)
 }
 
 async fn send(state: &AppState, request: axum::http::request::Builder) -> (u16, Value) {
@@ -703,6 +721,12 @@ async fn a_requested_ranking_waits_without_jobs_while_the_llm_is_off() {
     get_json_with_key(&no_llm, &uri).await;
     assert!(!worker::run_one(&no_llm).await.unwrap());
     assert_eq!(count_jobs(&no_llm, id).await, 1);
+    // A cached answer would hide the request that has the artist ranked later.
+    sqlx::query("UPDATE artist_schedule SET next_at = now() + interval '7 days'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(cache_control(&no_llm, &uri).await, "no-store");
 
     // Once there is an LLM again, any request leads to the ranking.
     liner.state = Ranking::new(&db.pool, 1000).await.state;
@@ -736,25 +760,37 @@ async fn a_request_that_loses_a_race_reports_the_other_requests_job() {
         }
         // This request can't see those rows yet, and then waits for them.
         let uri = format!("/v1/artist/{id}");
-        let commit_once_it_waits = async {
-            let waits = "SELECT EXISTS (SELECT FROM pg_stat_activity
-                         WHERE datname = current_database() AND wait_event_type = 'Lock')";
-            while !sqlx::query_scalar::<_, bool>(waits)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            other.commit().await.unwrap();
-        };
-        let ((_, body), ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::join!(get_json(&state, &uri), commit_once_it_waits)
-        })
-        .await
-        .expect("the request never waited for the other one's rows");
+        let (_, body) = commit_once_waited_for(&db.pool, other, "", get_json(&state, &uri)).await;
         assert_eq!(body["enrichment"], expected);
     }
+}
+
+/// Runs `request` until it waits for a lock that `other` holds, then runs the SQL `last` in
+/// `other`, commits it, and returns the answer.
+async fn commit_once_waited_for<T>(
+    pool: &PgPool,
+    mut other: Transaction<'_, Postgres>,
+    last: &str,
+    request: impl Future<Output = T>,
+) -> T {
+    let commit = async {
+        let waits = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock')";
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::raw_sql(last).execute(&mut *other).await.unwrap();
+        other.commit().await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(request, commit).0
+    })
+    .await
+    .expect("the request never waited for the other transaction")
 }
 
 #[tokio::test]
@@ -880,4 +916,353 @@ async fn tags_without_a_bio_are_not_fetched_again_with_another_source() {
     get_json(&state, &format!("/v1/artist/{id}")).await;
     assert!(worker::run_one(&state).await.unwrap());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// The `Cache-Control` header of an answer, after checking that the request succeeded.
+async fn cache_control(state: &AppState, uri: &str) -> String {
+    cache_control_of(state, Request::get(uri)).await
+}
+
+async fn cache_control_of(state: &AppState, request: axum::http::request::Builder) -> String {
+    let res = build_router(state.clone())
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    res.headers()["cache-control"].to_str().unwrap().into()
+}
+
+const KEPT: &str = "public, max-age=86400";
+
+#[tokio::test]
+async fn only_a_finished_artist_may_be_kept_by_caches() {
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    let id = Uuid::new_v4();
+    let uri = format!("/v1/artist/{id}");
+    for _ in 0..2 {
+        assert_eq!(cache_control(&state, &uri).await, "no-store");
+    }
+    assert!(worker::run_one(&state).await.unwrap());
+    assert_eq!(cache_control(&state, &uri).await, KEPT);
+    assert_redis_keeps(&format!("liner:artist:{id}"), 7).await;
+    let with_key = with_new_key(&state, &uri).await;
+    assert_eq!(cache_control_of(&state, with_key).await, "no-store");
+
+    // Its sources are due within the day, so a cache would hide the request that asks them.
+    sqlx::query("UPDATE artist_schedule SET next_at = now() + interval '23 hours'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(cache_control(&state, &uri).await, "no-store");
+
+    // `complete`, but without Last.fm's part.
+    state.lastfm = Some(Lastfm::new(&always(pro_required).await.0, LASTFM_KEY));
+    let (id, body) = enrich_new_artist(&state).await;
+    assert_eq!(body["enrichment"], "complete");
+    let uri = format!("/v1/artist/{id}");
+    assert_eq!(cache_control(&state, &uri).await, "no-store");
+}
+
+#[tokio::test]
+async fn similar_artists_may_be_kept_only_once_no_request_would_have_them_ranked() {
+    let db = Database::new().await;
+    let mut liner = Ranking::new(&db.pool, 1000).await;
+    liner.state.lastfm = None;
+    let id = Uuid::new_v4();
+    // The graph first, because it answers even the request that queues the job with a 200.
+    let uris = [
+        format!("/v1/graph/{id}"),
+        format!("/v1/artist/{id}/similar"),
+    ];
+    let assert_all = async |state: &AppState, expected: &str| {
+        for uri in &uris {
+            assert_eq!(cache_control(state, uri).await, expected, "{uri}");
+        }
+    };
+
+    assert_all(&liner.state, "no-store").await;
+    assert!(worker::run_one(&liner.state).await.unwrap());
+    // Unranked candidates, which a request with a key would have ranked.
+    assert_all(&liner.state, "no-store").await;
+    // Without an LLM they are all there is.
+    let no_llm = AppState {
+        llm: None,
+        ..liner.state.clone()
+    };
+    assert_all(&no_llm, KEPT).await;
+
+    assert_eq!(liner.rank(id).await["status"], "ready");
+    assert_all(&liner.state, KEPT).await;
+
+    // A deeper graph shows the edges of Band B, whose own ranking is still running.
+    let b = format!("/v1/artist/{B}/similar");
+    assert_eq!(get_json_with_key(&liner.state, &b).await.0, 202);
+    let deeper = format!("/v1/graph/{id}?depth=2");
+    assert_eq!(cache_control(&liner.state, &deeper).await, "no-store");
+}
+
+/// Last.fm caps how much of its data may be stored, and nothing could count copies in a cache.
+#[tokio::test]
+async fn answers_with_lastfm_data_are_never_kept_by_caches() {
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    state.listenbrainz = ListenBrainz::new(&always(|| Json(json!([])).into_response()).await.0);
+    let id = Uuid::new_v4();
+    let uris = [
+        format!("/v1/artist/{id}"),
+        format!("/v1/artist/{id}/similar"),
+        format!("/v1/graph/{id}"),
+    ];
+    for uri in &uris {
+        get_json(&state, uri).await;
+    }
+    while worker::run_one(&state).await.unwrap() {}
+    let candidates = get_json(&state, &uris[1]).await.1;
+    assert_eq!(candidates["status"], "candidates");
+    assert_eq!(candidates["attribution"][0]["source"], "lastfm");
+    assert_eq!(cache_control(&state, &uris[1]).await, "no-store");
+
+    sqlx::query(
+        "INSERT INTO similar_edges (from_mbid, to_mbid, score, kind, sources)
+         VALUES ($1, gen_random_uuid(), 1, 'sound', ARRAY['lastfm'])",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for uri in &uris {
+        let (_, body) = get_json(&state, uri).await;
+        assert_eq!(body["attribution"][0]["source"], "lastfm", "{uri}");
+        assert_eq!(cache_control(&state, uri).await, "no-store", "{uri}");
+    }
+
+    // Nothing else keeps them out of caches: without Last.fm's rows, the same answers may stay.
+    for delete in [
+        "DELETE FROM artist_tags",
+        "DELETE FROM similar_candidates",
+        "DELETE FROM similar_edges",
+    ] {
+        sqlx::query(delete).execute(&db.pool).await.unwrap();
+    }
+    for uri in &uris {
+        assert_eq!(cache_control(&state, uri).await, KEPT, "{uri}");
+    }
+}
+
+/// Last.fm's artists change the scores and order of the others, so they count even if `limit`
+/// leaves them out.
+#[tokio::test]
+async fn lastfm_artists_beyond_the_limit_keep_answers_out_of_caches() {
+    const A: &str = "a0000000-0000-4000-8000-000000000001";
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    let (lb, _) =
+        always(|| Json(json!([{"artist_mbid": A, "name": "Band A", "score": 1}])).into_response())
+            .await;
+    state.listenbrainz = ListenBrainz::new(&lb);
+    let id = Uuid::new_v4();
+    let similar = format!("/v1/artist/{id}/similar?limit=1");
+    let graph = format!("/v1/graph/{id}?limit=1");
+    let assert_both = async |status: &str, expected: &str| {
+        for uri in [&similar, &graph] {
+            let (_, body) = get_json(&state, uri).await;
+            assert_eq!(body["status"], status, "{uri}");
+            assert_eq!(body["attribution"], json!([]), "{uri}");
+            assert_eq!(cache_control(&state, uri).await, expected, "{uri}");
+        }
+    };
+    get_json(&state, &similar).await;
+    assert!(worker::run_one(&state).await.unwrap());
+
+    // Band A scores 0.5 only because Last.fm answered with Band B.
+    let shown = get_json(&state, &similar).await.1["similar"].clone();
+    assert_eq!(
+        (&shown[0]["mbid"], &shown[0]["score"]),
+        (&json!(A), &json!(0.5))
+    );
+    assert_both("candidates", "no-store").await;
+    let run = async |sql: &str| sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+    run("DELETE FROM similar_candidates WHERE source = 'lastfm'").await;
+    assert_both("candidates", KEPT).await;
+
+    run(&format!(
+        "INSERT INTO similar_edges (from_mbid, to_mbid, score, kind, sources)
+         VALUES ('{id}', '{A}', 0.9, 'sound', ARRAY['listenbrainz']),
+                ('{id}', '{B}', 0.1, 'sound', ARRAY['lastfm'])"
+    ))
+    .await;
+    assert_both("ready", "no-store").await;
+    run("DELETE FROM similar_edges WHERE 'lastfm' = ANY(sources)").await;
+    assert_both("ready", KEPT).await;
+}
+
+#[tokio::test]
+async fn a_trim_does_not_cut_short_the_wait_after_a_failure() {
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    state.lastfm = Some(Lastfm::new(&working_lastfm().await, LASTFM_KEY));
+    let id = Uuid::new_v4();
+    let uris = [
+        format!("/v1/artist/{id}"),
+        format!("/v1/artist/{id}/similar"),
+        format!("/v1/graph/{id}"),
+    ];
+    // Last.fm answers. The others refuse, which has the longest wait.
+    let (refuses, _) = always(|| StatusCode::FORBIDDEN.into_response()).await;
+    state.wiki = Wikipedia::new(&refuses, &refuses);
+    state.listenbrainz = ListenBrainz::new(&refuses);
+    for uri in &uris {
+        get_json(&state, uri).await;
+    }
+    while worker::run_one(&state).await.unwrap() {}
+    // A ranking, and the wait after the LLM failed to make the next one.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO similar_edges (from_mbid, to_mbid, score, kind, sources)
+         VALUES ('{id}', '{B}', 1, 'sound', ARRAY['lastfm']);
+         UPDATE artist_schedule SET rank_at = now() + interval '1 hour' WHERE kind = 'similar'"
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let schedule = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT concat_ws(' ', kind, next_at, rank_at) FROM artist_schedule ORDER BY kind",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = schedule().await;
+    assert_eq!(before.len(), 2);
+
+    assert_eq!(lastfm_cap::trim(&db.pool, 0).await.unwrap(), 1);
+    assert_eq!(schedule().await, before);
+    for uri in &uris {
+        let (_, body) = get_json(&state, uri).await;
+        assert_eq!(body["attribution"], json!([]), "{uri}");
+        assert_eq!(cache_control(&state, uri).await, "no-store", "{uri}");
+    }
+    assert_eq!(count_jobs(&state, id).await, 2);
+}
+
+/// Rows can go, or arrive, between two queries of one request.
+#[tokio::test]
+async fn an_answer_that_changes_while_it_is_read_is_not_kept_by_caches() {
+    let db = Database::new().await;
+    let state = state(&db.pool).await;
+    let finished = [
+        "INSERT INTO artist_tags (mbid, source, name, position) VALUES ('{id}', 'lastfm', 'rock', 0)",
+        "INSERT INTO similar_edges (from_mbid, to_mbid, score, kind, sources)
+         VALUES ('{id}', gen_random_uuid(), 1, 'sound', ARRAY['lastfm'])",
+        "INSERT INTO artist_schedule (kind, mbid, finished_at, next_at)
+         SELECT kind, '{id}', now(), now() + interval '30 days'
+         FROM unnest(ARRAY['enrich', 'similar']) kind",
+    ];
+    let running = [
+        "INSERT INTO jobs (kind, mbid, status)
+         SELECT kind, '{id}', 'running' FROM unnest(ARRAY['enrich', 'similar']) kind",
+        "INSERT INTO artist_schedule (kind, mbid, finished_at)
+         SELECT kind, '{id}', now() FROM unnest(ARRAY['enrich', 'similar']) kind",
+    ];
+    // What `lastfm_cap::trim` does, and what a job does when it finishes.
+    let trim = "DELETE FROM artist_tags; DELETE FROM similar_edges;
+                UPDATE artist_schedule SET next_at = now(), rank_at = now()";
+    let finish = "
+        INSERT INTO artist_bios (mbid, source, summary) VALUES ('{id}', 'wikipedia', 'A band.');
+        INSERT INTO similar_edges (from_mbid, to_mbid, score, kind, sources)
+        VALUES ('{id}', gen_random_uuid(), 1, 'sound', ARRAY['listenbrainz']);
+        UPDATE jobs SET status = 'done';
+        UPDATE artist_schedule SET next_at = now() + interval '30 days'";
+    // Each request waits for `table`. It reads the trimmed rows after that, and those that the
+    // job adds before.
+    for (before, change, path, table) in [
+        (&finished[..], trim, "/v1/artist/{id}", "images"),
+        (&finished, trim, "/v1/artist/{id}/similar", "similar_edges"),
+        (&finished, trim, "/v1/graph/{id}", "similar_edges"),
+        (&running, finish, "/v1/artist/{id}", "images"),
+        (
+            &running,
+            finish,
+            "/v1/artist/{id}/similar",
+            "similar_candidates",
+        ),
+        (&running, finish, "/v1/graph/{id}", "similar_candidates"),
+    ] {
+        let id = Uuid::new_v4().to_string();
+        for sql in before {
+            sqlx::raw_sql(&sql.replace("{id}", &id))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::raw_sql(&format!("LOCK TABLE {table}"))
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let uri = path.replace("{id}", &id);
+        let change = change.replace("{id}", &id);
+        let request = cache_control(&state, &uri);
+        let kept = commit_once_waited_for(&db.pool, other, &change, request).await;
+        assert_eq!(kept, "no-store", "{uri} during {change}");
+    }
+}
+
+/// MediaWiki reports most errors with HTTP 200.
+#[tokio::test]
+async fn a_wikidata_error_is_a_failed_source_but_a_missing_article_is_not() {
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    // Another source answers, so the job is done either way.
+    let (fanart, _) = always(|| Json(json!({})).into_response()).await;
+    state.fanart = Some(Fanart::new(&fanart, FANART_KEY));
+    for (answer, error, kept) in [
+        (
+            json!({"error": {"code": "maxlag", "info": "Waiting for a database"}}),
+            Some("wikipedia: wikidata sent an answer liner cannot read"),
+            "no-store",
+        ),
+        (
+            json!({"entities": {}}),
+            Some("wikipedia: wikidata sent an answer liner cannot read"),
+            "no-store",
+        ),
+        (json!({"entities": {"Q42": {"sitelinks": {}}}}), None, KEPT),
+        (json!({"entities": {"Q42": {"missing": ""}}}), None, KEPT),
+        // Good for Wikidata, but Wikipedia then sends it too.
+        (
+            json!({"entities": {"Q42": {"sitelinks": {"enwiki": {"title": "Fake Band"}}}},
+                "type": "internal_error", "title": "This is not a summary."}),
+            Some("wikipedia: wikipedia sent an answer liner cannot read"),
+            "no-store",
+        ),
+    ] {
+        let sent = answer.clone();
+        let (wiki, _) = always(move || Json(sent.clone()).into_response()).await;
+        state.wiki = Wikipedia::new(&wiki, &wiki);
+        let (id, body) = enrich_new_artist(&state).await;
+        assert_eq!(body["enrichment"], "complete", "{answer}");
+        assert_eq!(last_error(&state, id).await.as_deref(), error, "{answer}");
+        let uri = format!("/v1/artist/{id}");
+        assert_eq!(cache_control(&state, &uri).await, kept, "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_release_group_without_a_cover_is_not_kept_by_caches() {
+    let db = Database::new().await;
+    let mut state = state(&db.pool).await;
+    for (archive_status, kept) in [
+        (StatusCode::TEMPORARY_REDIRECT, KEPT),
+        (StatusCode::NOT_FOUND, "no-store"),
+        (StatusCode::BAD_GATEWAY, "no-store"),
+    ] {
+        let (archive, _) = always(move || archive_status.into_response()).await;
+        state.cover_art = CoverArt::new(&archive);
+        let uri = format!("/v1/release-group/{}", Uuid::new_v4());
+        assert_eq!(cache_control(&state, &uri).await, kept, "{archive_status}");
+    }
 }

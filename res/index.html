@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <title>liner: a music metadata API</title>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <meta name="description" content="How to use liner, a free and open-source music metadata API."/>
+    <style>
+        :root { color-scheme: light dark; }
+        body { max-width: 42rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; font: 1rem/1.6 system-ui, sans-serif; overflow-wrap: break-word; }
+        h1 { margin: 0; }
+        h2 { margin-top: 2.5rem; font-size: 1.25rem; }
+        code { font-size: .9em; }
+        pre { overflow-x: auto; padding: .75rem 1rem; border: 1px solid #8886; border-radius: .375rem; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { padding: .5rem .75rem .5rem 0; border-bottom: 1px solid #8886; text-align: left; vertical-align: top; }
+        li { margin: .35rem 0; }
+        td code { overflow-wrap: anywhere; }
+    </style>
+</head>
+<body>
+<h1>liner</h1>
+<p>liner is an open-source music metadata API. It serves artists, release groups, and labels from a
+    MusicBrainz mirror, adds bios and images from other sources, and suggests similar artists.</p>
+<p><a href="/scalar">Browse the endpoints</a> or <a href="https://github.com/aglowinthefield/liner">read the source</a>.</p>
+<pre><code>curl "https://liner.halfnotes.club/v1/search?q=nirvana"</code></pre>
+<p><strong>There is no uptime promise.</strong> liner can be slow, change, or go away, so make your app work without it.</p>
+
+<h2>Limits</h2>
+<p>liner counts the requests that reach its server:</p>
+<table>
+    <tr><th>Caller</th><th>Requests per minute</th></tr>
+    <tr><td>Without a key</td><td>$anon_per_min for each IPv4 address or IPv6 <code>/64</code> network</td></tr>
+    <tr><td>With a key</td><td>$key_per_min, unless your key has its own limit</td></tr>
+</table>
+<ul>
+    <li>Over the limit, liner answers <code>429</code>. Wait for the number of seconds in <code>Retry-After</code>.</li>
+    <li>A batch counts one request for each item in it. Requests that get a <code>429</code> count too. A batch
+        that is too big gets a <code>400</code> and counts as one request.</li>
+    <li>Answers can come from Cloudflare's cache. Those don't count toward the limits above. MusicBrainz data in
+        an answer can be about 8 days old.</li>
+    <li>Cloudflare has a separate limit for bursts. It can block an IP address for 10 seconds after 100 requests in
+        10 seconds. Cached answers and requests with a key count toward that one.</li>
+</ul>
+
+<h2>API keys</h2>
+<p>You need a key only for a higher limit, or to have similar artists ranked by a language model.
+    To ask for one, <a href="https://github.com/aglowinthefield/liner/issues/new">open a GitHub issue</a>
+    that says what you are building and how many requests you expect. Issues are public, so leave
+    out anything private.</p>
+<p>Send the key in the <code>X-Liner-Key</code> header. Keep it out of URLs and public code.</p>
+
+<h2>Pending answers</h2>
+<p>The first request for an artist starts a background job, and liner answers with what it has so far.</p>
+<table>
+    <tr><th>Endpoint</th><th>While no results are available</th></tr>
+    <tr><td><code>/v1/artist/{mbid}</code></td><td><code>200</code> with <code>"enrichment": "pending"</code>. The bio, images, and tags can be missing.</td></tr>
+    <tr><td><code>/v1/artist/{mbid}/similar</code></td><td><code>202</code> with <code>"status": "pending"</code></td></tr>
+    <tr><td><code>/v1/graph/{mbid}</code></td><td><code>200</code> with <code>"status": "pending"</code></td></tr>
+</table>
+<p>Later jobs refresh the artist. While one runs, liner answers <code>200</code> with what it has,
+    and <code>enrichment</code> can be <code>pending</code> again.</p>
+<p>To poll, repeat the same request after 5 seconds, then double the wait each time. Stop after a
+    few tries and use what you have. Each try counts toward your limit.</p>
+<ul>
+    <li><code>"enrichment": "failed"</code> means that the job failed, or that liner couldn't check on it. Don't
+        poll. After an hour, your next request can start another job.</li>
+    <li><code>"status": "candidates"</code> means that the similar artists are not ranked. Only a request with a key
+        starts a ranking, and liner ranks a limited number of artists a day, so don't poll for it.</li>
+</ul>
+
+<h2>Attribution</h2>
+<p>If you show data from liner, credit where it came from:</p>
+<ul>
+    <li><strong>Last.fm:</strong> some bios, tags, and similar artists are powered by AudioScrobbler and
+        <a href="https://www.last.fm/">Last.fm</a>. When an answer's <code>attribution</code> list names Last.fm, show the
+        name and link it to the <code>url</code> beside it. <a href="https://www.last.fm/api/tos">Last.fm's terms</a>
+        allow only non-commercial use.</li>
+    <li><strong>Bios:</strong> show the <code>license</code> and link to the <code>url</code> that come with each bio. The
+        text is from Wikipedia or Last.fm.</li>
+    <li><strong>Everything else:</strong> names, releases, and links are from <a href="https://musicbrainz.org/">MusicBrainz</a>, covers from the
+        <a href="https://coverartarchive.org/">Cover Art Archive</a>, artist images from Wikipedia and
+        <a href="https://fanart.tv/">fanart.tv</a>, and similar artists also from
+        <a href="https://listenbrainz.org/">ListenBrainz</a>.</li>
+</ul>
+<p>When <code>status</code> is <code>ready</code>, a language model chose the order, <code>kind</code>, and
+    <code>reason</code> of the similar artists. They can be wrong.</p>
+
+<h2>What liner logs</h2>
+<ul>
+    <li>Requests to <code>liner.halfnotes.club</code> pass through Cloudflare first.</li>
+    <li>The web server there logs each request that reaches it: the time, your IP address, the URL with any
+        search text, the status, and how long it took. It leaves out headers, so it doesn't log your API key.</li>
+    <li>liner logs its own errors. They can include an artist's ID or the text of a search.</li>
+    <li>Logs can be sent to Grafana Cloud for monitoring.</li>
+    <li>To apply the limits, liner counts requests by IP address or key. Each count expires after about a minute.</li>
+    <li>liner stores a name and a hash for each API key, not the key itself.</li>
+</ul>
+</body>
+</html>

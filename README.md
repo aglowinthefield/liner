@@ -45,6 +45,24 @@ liner sends at most 8 lookups at once to the MusicBrainz server from each proces
 
 A failed lookup is never cached and never reads as "not found": the endpoint answers `500`. A batch still answers `200`, with `lookup_failed: true` on each album it could not look up, or a `null` name.
 
+## Caching
+
+A complete answer carries `Cache-Control: public, max-age=86400`, so Cloudflare and clients can keep it for a day. Everything else carries `no-store`:
+
+- Errors, `/healthz`, the pages at `/` and `/scalar`, and `POST` requests.
+- Any request with an `X-Liner-Key` header, because it can start a ranking.
+- Any answer that shows Last.fm data, and similar-artist and graph answers for an artist with any stored Last.fm candidate or ranking, even if `limit` leaves it out. Last.fm caps stored data at 50 MB, and liner can't count or delete copies outside its database.
+- Artist, similar-artist, and graph answers while a job runs, a source is missing, a ranking waits, or the sources are due again within a day.
+- Graphs deeper than 1, because liner checks only the root artist's jobs.
+- Release groups without a cover, because the archive may not have answered.
+- Matches that aren't `confident`, because MusicBrainz may add the album.
+
+With `LASTFM_API_KEY` set, most well-known artists have Last.fm tags, so expect their answers to be `no-store`. An artist without Last.fm data can still be kept, and so can labels, searches, release groups with a cover, and confident matches.
+
+Redis keeps the MusicBrainz part of artist answers and confident matches for 7 days, searches for an hour, and other matches, labels, release groups, and names for a day. It never holds bios, rankings, or their status, which come from Postgres on each request.
+
+Cloudflare needs the rules in [`deploy/`](deploy/README.md#cloudflare-rules) to cache anything.
+
 ## The job queue
 
 `GET /v1/artist/{mbid}` answers from what is stored and never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv. If nothing recent is stored it queues an `enrich` job and sets `enrichment: "pending"`; the worker fetches the sources and stores bios, tags, and images, and the next request returns them with `enrichment: "complete"`. Similar-artist ranking runs through the same queue.
@@ -78,7 +96,10 @@ On the Droplet, Grafana Alloy sends these to Grafana Cloud, and `deploy/alerts.y
 [Last.fm's API terms](https://www.last.fm/api/tos) ask for credit and cap stored data at 50 MB.
 
 - Artist, similar-artist, and graph answers have an `attribution` list. When it names Last.fm, show the name and link it to `url`.
-- Once a minute, the worker drops the oldest Last.fm data if there is more than 25 MB of it. Indexes can double that on disk. Rankings that Last.fm fed count too, so the LLM ranks those artists again when a client with an API key next asks. Long bios, names, and tag lists are cut before they are stored.
+- Answers with Last.fm data are `no-store`, so no cache holds a copy outside that cap.
+- Once a minute, the worker drops the oldest Last.fm data if there is more than 25 MB of it. Indexes can double that on disk. Rankings that Last.fm fed count too, so the LLM ranks those artists again when a client with an API key next asks.
+- The next request for an artist that lost its data queues a job to fetch it again. If a failed source is waiting for its retry, that happens after the wait.
+- Long bios, names, and tag lists are cut before they are stored.
 
 ## Migrations
 

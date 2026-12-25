@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{cache::Cache, musicbrainz};
+use crate::{
+    cache::{Cache, DEFAULT_TTL, WEEK},
+    musicbrainz,
+};
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct MatchRequest {
@@ -225,6 +228,20 @@ fn clean_title(title: &str) -> String {
     title.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
+fn match_status(candidates: &[MatchCandidate], album_name: &str) -> MatchStatus {
+    let wanted = normalize(album_name);
+    let wanted_plain = normalize(&strip_edition(album_name));
+    let title_matches = |title: &str| {
+        let n = normalize(title);
+        n == wanted || normalize(&strip_edition(title)) == wanted_plain
+    };
+    match candidates.first() {
+        Some(best) if best.score >= 90 && title_matches(&best.title) => MatchStatus::Confident,
+        Some(best) if best.score >= 70 => MatchStatus::Ambiguous,
+        _ => MatchStatus::NotFound,
+    }
+}
+
 /// Search MusicBrainz for a single (artist, album) pair and return ranked candidates. Fails if
 /// any search it needed failed, so an outage never reads as "not found".
 pub async fn match_album(
@@ -240,27 +257,17 @@ pub async fn match_album(
     ))?;
     let cache_key = format!("liner:match:v4:{searched}");
 
+    // MusicBrainz may add an album that is missing now, so only a found one is kept for long.
+    let ttl = |candidates: &Vec<MatchCandidate>| match match_status(candidates, album_name) {
+        MatchStatus::Confident => WEEK,
+        MatchStatus::Ambiguous | MatchStatus::NotFound => DEFAULT_TTL,
+    };
     let candidates = cache
-        .get_or_fetch(&cache_key, || {
+        .get_or_fetch_with_ttl(&cache_key, ttl, || {
             fetch_candidates(base_url, artist_name, album_name)
         })
         .await?;
-
-    let wanted = normalize(album_name);
-    let wanted_plain = normalize(&strip_edition(album_name));
-    let title_matches = |title: &str| {
-        let n = normalize(title);
-        n == wanted || normalize(&strip_edition(title)) == wanted_plain
-    };
-    let status = if candidates.is_empty() {
-        MatchStatus::NotFound
-    } else if candidates[0].score >= 90 && title_matches(&candidates[0].title) {
-        MatchStatus::Confident
-    } else if candidates[0].score >= 70 {
-        MatchStatus::Ambiguous
-    } else {
-        MatchStatus::NotFound
-    };
+    let status = match_status(&candidates, album_name);
 
     let best = candidates
         .first()

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     artist::model::get_artist,
-    musicbrainz, ratelimit,
+    db, edge_cache, musicbrainz, ratelimit,
     similar::model as similar,
     sources::{lastfm, Attribution},
     AppState,
@@ -91,7 +91,7 @@ pub async fn get_graph(
     let depth = params.depth.unwrap_or(1).clamp(1, MAX_DEPTH);
     let limit = params.limit.unwrap_or(8).clamp(1, 20);
     match build(&state, mbid, artist.name, depth, limit, caller.has_key).await {
-        Ok(graph) => (StatusCode::OK, Json(graph)).into_response(),
+        Ok((graph, complete)) => edge_cache::complete_if(complete, Json(graph)),
         Err(e) => {
             tracing::error!("graph for {mbid} failed: {e:#}");
             (
@@ -103,6 +103,8 @@ pub async fn get_graph(
     }
 }
 
+/// The graph, and whether it is complete. Only the root artist's jobs are checked, so a graph
+/// that shows other artists' edges never counts as complete.
 async fn build(
     state: &AppState,
     root: Uuid,
@@ -110,8 +112,10 @@ async fn build(
     depth: u32,
     limit: i64,
     may_rank: bool,
-) -> anyhow::Result<Graph> {
+) -> anyhow::Result<(Graph, bool)> {
     let progress = similar::request(state, root, may_rank).await?;
+    let mut db = db::snapshot(&state.pool).await?;
+    let complete = depth == 1 && similar::complete(state, &mut db, root).await?;
     let mut uses_lastfm = false;
     let mut nodes: BTreeMap<Uuid, String> = BTreeMap::from([(root, root_name.clone())]);
     let mut edges: Vec<GraphEdge> = Vec::new();
@@ -131,7 +135,7 @@ async fn build(
         )
         .bind(&frontier)
         .bind(limit)
-        .fetch_all(&state.pool)
+        .fetch_all(&mut *db)
         .await?;
 
         let mut next = Vec::new();
@@ -153,11 +157,11 @@ async fn build(
     let status = if edges.iter().any(|e| e.from == root) {
         similar::SimilarStatus::Ready
     } else {
-        let has_candidates = !similar::load_candidates(state, root).await?.is_empty();
+        let has_candidates = !similar::load_candidates(&mut *db, root).await?.is_empty();
         similar::unranked_status(progress, has_candidates)
     };
 
-    Ok(Graph {
+    let graph = Graph {
         root,
         status,
         nodes: nodes
@@ -169,5 +173,6 @@ async fn build(
             .then(|| lastfm::attribution(&root_name, None))
             .into_iter()
             .collect(),
-    })
+    };
+    Ok((graph, complete))
 }

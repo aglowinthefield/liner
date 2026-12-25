@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
+
+use crate::edge_cache;
 
 pub const KIND_SIMILAR: &str = "similar";
 pub const KIND_ENRICH: &str = "enrich";
@@ -134,6 +136,36 @@ pub async fn request(
         finished_age_secs,
         active,
     })
+}
+
+/// Whether no job is active, and no request within [`edge_cache::MAX_AGE`] would queue one, with
+/// an API key or without. False if a source is missing, because it is asked again sooner, and
+/// while a ranking that a caller asked for waits, even without an LLM.
+///
+/// Read it in the same [`crate::db::snapshot`] as the data it is about. A job commits its data
+/// before it stops being active, and the transaction in which `lastfm_cap::trim` deletes data
+/// leaves a job or ranking due within that time. So a snapshot in which this is true has all of
+/// the data. Reading one before the other would miss a trim or a finished job in between.
+pub async fn settled(
+    db: impl PgExecutor<'_>,
+    kind: &str,
+    mbid: Uuid,
+    can_rank: bool,
+) -> anyhow::Result<bool> {
+    let settled: Option<bool> = sqlx::query_scalar(
+        "SELECT next_at > now() + make_interval(secs => $3)
+                AND NOT (rank_at IS NOT NULL AND ($4 OR rank_requested))
+                AND NOT EXISTS (SELECT FROM jobs WHERE kind = $1 AND mbid = $2
+                                AND status IN ('pending', 'running'))
+         FROM artist_schedule WHERE kind = $1 AND mbid = $2",
+    )
+    .bind(kind)
+    .bind(mbid)
+    .bind(edge_cache::MAX_AGE.as_secs_f64())
+    .bind(can_rank)
+    .fetch_optional(db)
+    .await?;
+    Ok(settled.unwrap_or(false))
 }
 
 /// Whether a job may ask the artist's sources. A job can also be queued only to rank.

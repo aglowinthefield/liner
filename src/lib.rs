@@ -3,6 +3,8 @@ pub mod artist;
 pub mod cache;
 pub mod config;
 pub mod db;
+pub mod docs;
+pub mod edge_cache;
 pub mod enrich;
 pub mod entities;
 pub mod graph;
@@ -26,6 +28,7 @@ use axum::{
 };
 use sqlx::PgPool;
 use utoipa::OpenApi;
+use utoipa_scalar::{Scalar, Servable};
 
 use crate::cache::Cache;
 
@@ -128,6 +131,13 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             ratelimit::middleware,
         ))
+        // Added after the rate limiter, so a caller who is over the limit can still read about it.
+        .route("/", get(docs::page))
+        .merge(
+            Scalar::with_url("/scalar", ApiDoc::openapi())
+                .custom_html(include_str!("../res/scalar.html")),
+        )
+        .layer(axum::middleware::from_fn(edge_cache::middleware))
         .layer(metrics::layer())
         .with_state(state)
 }

@@ -1,13 +1,12 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
     response::IntoResponse,
     Json,
 };
 use uuid::Uuid;
 
 use super::model::{self, ArtistResponse};
-use crate::{enrich, musicbrainz, sources::lastfm, AppState};
+use crate::{edge_cache, enrich, musicbrainz, sources::lastfm, AppState};
 
 #[utoipa::path(
     get, path = "/v1/artist/{mbid}",
@@ -25,12 +24,13 @@ pub async fn get_artist(
 ) -> impl IntoResponse {
     match model::get_artist(&state.mb_api_url, mbid, &state.cache).await {
         Ok(artist) => {
-            let (enrichment, status) = enrich::lookup(&state, mbid).await;
-            let attribution = enrichment
+            let (enrichment, status, settled) = enrich::lookup(&state, mbid).await;
+            let attribution: Vec<_> = enrichment
                 .uses_lastfm()
                 .then(|| lastfm::attribution(&artist.name, enrichment.lastfm_url))
                 .into_iter()
                 .collect();
+            let complete = settled && attribution.is_empty();
             let body = ArtistResponse {
                 artist,
                 bio: enrichment.bio,
@@ -39,7 +39,7 @@ pub async fn get_artist(
                 enrichment: status,
                 attribution,
             };
-            (StatusCode::OK, Json(body)).into_response()
+            edge_cache::complete_if(complete, Json(body))
         }
         Err(e) => musicbrainz::error_response(&e, "artist"),
     }

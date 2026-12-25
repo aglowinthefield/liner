@@ -54,6 +54,19 @@ async fn rows(pool: &PgPool, id: Uuid) -> [i64; 4] {
     counts
 }
 
+/// Which kinds of job the artist's next request would queue, and `rank` if a ranking is due.
+async fn due(pool: &PgPool, id: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT kind FROM artist_schedule WHERE mbid = $1 AND next_at <= now()
+         UNION ALL SELECT 'rank' FROM artist_schedule WHERE mbid = $1 AND rank_at <= now()
+         ORDER BY kind",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn the_worker_drops_the_oldest_lastfm_data_over_the_cap() {
     let db = Database::new().await;
@@ -61,11 +74,23 @@ async fn the_worker_drops_the_oldest_lastfm_data_over_the_cap() {
 
     let old = store_artist(&pool, 2, 10_000).await;
     let new = store_artist(&pool, 1, 10_000).await;
+    for id in [old, new] {
+        sqlx::query(
+            "INSERT INTO artist_schedule (kind, mbid, next_at)
+             SELECT kind, $1, now() + interval '7 days' FROM unnest(ARRAY['similar', 'enrich']) kind",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     assert_eq!(lastfm_cap::trim(&pool, 50_000).await.unwrap(), 0);
     assert_eq!(lastfm_cap::trim(&pool, 15_000).await.unwrap(), 1);
     // What other sources supplied stays, except the ranking, which goes as a whole.
     assert_eq!(rows(&pool, old).await, [1, 0, 1, 0]);
     assert_eq!(rows(&pool, new).await, [2, 1, 2, 2]);
+    assert_eq!(due(&pool, old).await, ["enrich", "rank", "similar"]);
+    assert!(due(&pool, new).await.is_empty());
 
     // 60 MB of Last.fm bios. The worker trims them without being asked.
     for age in 0..60 {

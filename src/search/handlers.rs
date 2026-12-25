@@ -8,7 +8,7 @@ use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
 use super::model;
-use crate::AppState;
+use crate::{edge_cache, AppState};
 
 #[derive(Deserialize, IntoParams, ToSchema)]
 pub struct SearchParams {
@@ -38,7 +38,7 @@ pub async fn search(
     }
 
     match model::search(&state.mb_api_url, params.q.trim(), &state.cache).await {
-        Ok(response) => (StatusCode::OK, Json(serde_json::json!(response))).into_response(),
+        Ok(response) => edge_cache::complete_if(true, Json(response)),
         Err(e) => {
             tracing::error!("Search failed: {}", e);
             (

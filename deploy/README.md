@@ -96,6 +96,21 @@ Do all of this before the first push that runs CI's `deploy` job. That push buil
 
 11. Push to `main`. When CI is green, `https://liner-next.halfnotes.club/healthz` shows that commit.
 
+## Cloudflare rules
+
+Cloudflare doesn't cache JSON unless a rule makes it eligible. Create one **Cache Rule**:
+
+- **Expression:** `(http.host eq "liner.halfnotes.club" and starts_with(http.request.uri.path, "/v1/") and not has_key(http.request.headers, "x-liner-key") and not http.request.headers.truncated)`
+- **Cache eligibility:** Eligible for cache
+- **Edge TTL:** Use cache-control header if present, bypass cache if not
+- **Browser TTL:** Respect origin TTL
+
+Don't leave out the `has_key` part. Without it, Cloudflare can answer a request with an API key from its cache, and the request never reaches liner to start a ranking. Keep the `truncated` part too: when a request has too many headers, Cloudflare drops some from the list that `has_key` checks, and the key can be one of them.
+
+Don't set a TTL that ignores `Cache-Control`, or Cloudflare keeps pending answers.
+
+Create one **rate limiting rule**: when the path starts with `/v1/`, block an IP address for 10 seconds after 100 requests in 10 seconds. Cached answers and requests with an API key count toward it.
+
 ## Deploy
 
 CI connects as `deploy` and sends the commit SHA. For liner, `deploy.sh` refuses any commit that isn't the tip of `main`. It then pulls the images, dumps the app's database, starts the containers, and waits for their health checks. Last, it checks that they run the pulled images and, for liner, that `/healthz` shows the commit through Caddy.

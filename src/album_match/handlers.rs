@@ -8,8 +8,8 @@ use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
-use super::model::{self, AlbumMatch, MatchRequest, MatchResponse};
-use crate::{musicbrainz, ratelimit, AppState};
+use super::model::{self, AlbumMatch, MatchRequest, MatchResponse, MatchStatus};
+use crate::{edge_cache, musicbrainz, ratelimit, AppState};
 
 const MAX_BATCH: usize = 100;
 
@@ -48,7 +48,7 @@ pub async fn match_album(
     )
     .await
     {
-        Ok(m) => (StatusCode::OK, Json(m)).into_response(),
+        Ok(m) => edge_cache::complete_if(m.status == MatchStatus::Confident, Json(m)),
         Err(e) => musicbrainz::error_response(&e, "match"),
     }
 }

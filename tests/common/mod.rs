@@ -15,6 +15,22 @@ pub fn redis_url() -> String {
     Config::from_env().redis_url
 }
 
+/// Checks that Redis holds `key`, written just now, for `days`.
+pub async fn assert_redis_keeps(key: &str, days: i64) {
+    let client = redis::Client::open(redis_url()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let ttl: i64 = redis::cmd("TTL")
+        .arg(key)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let expected = days * 24 * 60 * 60;
+    assert!(
+        (expected - 100..=expected).contains(&ttl),
+        "{key}: {ttl} seconds"
+    );
+}
+
 /// A new database on the server in `DATABASE_URL`, dropped at the end of the test.
 pub struct Database {
     pub pool: PgPool,

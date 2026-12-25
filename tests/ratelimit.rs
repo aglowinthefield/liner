@@ -4,6 +4,7 @@ mod common;
 
 use axum::{body::Body, http::Request, Router};
 use common::{redis_url, Database};
+use http_body_util::BodyExt;
 use liner::{build_router, cache::Cache, ratelimit::RateLimitConfig, AppState};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -61,6 +62,7 @@ async fn anonymous_client_gets_429_after_limit() {
         .unwrap();
     assert_eq!(res.status(), 429);
     assert!(res.headers().contains_key("retry-after"));
+    assert_eq!(res.headers()["cache-control"], "no-store");
 
     let other = app
         .oneshot(get("/v1/match?artist=&album=", &unique_ip(), None))
@@ -88,15 +90,15 @@ async fn healthz_is_not_limited() {
 async fn unknown_api_key_is_rejected() {
     let db = Database::new().await;
     let app = app(&db.pool, 1000).await;
-    let res = app
-        .oneshot(get(
-            "/v1/match?artist=&album=",
-            &unique_ip(),
-            Some("lk_nope"),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 401);
+    for key in ["lk_nope", ""] {
+        let res = app
+            .clone()
+            .oneshot(get("/v1/match?artist=&album=", &unique_ip(), Some(key)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+    }
 }
 
 #[tokio::test]
@@ -145,6 +147,7 @@ async fn a_batch_uses_one_request_per_item() {
             .await
             .unwrap();
         assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["cache-control"], "no-store", "{path}");
         // 100 of the 150 are gone, so 50 single requests fit and the next one does not.
         for expected in std::iter::repeat_n(400, 50).chain([429]) {
             let res = app
@@ -217,4 +220,27 @@ async fn an_ipv6_64_shares_one_limit() {
         .await
         .unwrap();
     assert_eq!(res.status(), 400);
+}
+
+#[tokio::test]
+async fn the_documentation_page_shows_the_limits_and_is_not_limited() {
+    let db = Database::new().await;
+    let app = app(&db.pool, 1).await;
+    let ip = unique_ip();
+    for _ in 0..3 {
+        let res = app.clone().oneshot(get("/", &ip, None)).await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let page = res.into_body().collect().await.unwrap().to_bytes();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(page.contains("<td>1 for each IPv4") && page.contains("<td>1000, unless"));
+        assert!(!page.contains('$'), "a placeholder was not filled in");
+    }
+    // Paths that no route handles are errors too.
+    let res = app
+        .oneshot(get("/v1/no-such-path", &ip, None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    assert_eq!(res.headers()["cache-control"], "no-store");
 }

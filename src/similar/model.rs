@@ -5,12 +5,13 @@ use std::{
 
 use anyhow::Result;
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::rerank;
 use crate::{
+    db,
     jobs::{self, Progress},
     sources::{self, Attribution, MissingSources},
     AppState,
@@ -109,43 +110,50 @@ fn merge(rows: Vec<CandidateRow>) -> Vec<Merged> {
     merged
 }
 
-pub async fn load_candidates(state: &AppState, mbid: Uuid) -> Result<Vec<Merged>> {
+pub async fn load_candidates(db: impl PgExecutor<'_>, mbid: Uuid) -> Result<Vec<Merged>> {
     let rows: Vec<CandidateRow> = sqlx::query_as(
         "SELECT to_mbid, to_name, source, raw_score FROM similar_candidates WHERE from_mbid = $1",
     )
     .bind(mbid)
-    .fetch_all(&state.pool)
+    .fetch_all(db)
     .await?;
     Ok(merge(rows))
 }
 
-pub async fn load_edges(state: &AppState, mbid: Uuid, limit: i64) -> Result<Vec<SimilarArtist>> {
+pub async fn load_edges(
+    db: impl PgExecutor<'_>,
+    mbid: Uuid,
+    limit: i64,
+) -> Result<Vec<SimilarArtist>> {
     Ok(sqlx::query_as(
         "SELECT to_mbid AS mbid, to_name AS name, score, kind, reason, sources
          FROM similar_edges WHERE from_mbid = $1 ORDER BY score DESC, to_mbid LIMIT $2",
     )
     .bind(mbid)
     .bind(limit)
-    .fetch_all(&state.pool)
+    .fetch_all(db)
     .await?)
 }
 
 /// Returns the best data stored for the artist and queues a job if something better could be made
-/// for this caller. `may_rank` is whether the caller may trigger LLM ranking.
+/// for this caller. `may_rank` is whether the caller may trigger LLM ranking. The last value is
+/// [`complete`].
 pub async fn lookup(
     state: &AppState,
     mbid: Uuid,
     limit: usize,
     may_rank: bool,
-) -> Result<(SimilarStatus, Vec<SimilarArtist>)> {
+) -> Result<(SimilarStatus, Vec<SimilarArtist>, bool)> {
     // Before the data is read, so a job that finishes in between can't make an answer without
     // its results look final.
     let progress = request(state, mbid, may_rank).await?;
-    let edges = load_edges(state, mbid, limit as i64).await?;
+    let mut db = db::snapshot(&state.pool).await?;
+    let complete = complete(state, &mut db, mbid).await?;
+    let edges = load_edges(&mut *db, mbid, limit as i64).await?;
     if !edges.is_empty() {
-        return Ok((SimilarStatus::Ready, edges));
+        return Ok((SimilarStatus::Ready, edges, complete));
     }
-    let similar: Vec<SimilarArtist> = load_candidates(state, mbid)
+    let similar: Vec<SimilarArtist> = load_candidates(&mut *db, mbid)
         .await?
         .into_iter()
         .take(limit)
@@ -158,7 +166,8 @@ pub async fn lookup(
             sources: c.sources,
         })
         .collect();
-    Ok((unranked_status(progress, !similar.is_empty()), similar))
+    let status = unranked_status(progress, !similar.is_empty());
+    Ok((status, similar, complete))
 }
 
 /// The status of an artist without ranked edges. Without candidates it is `Pending` only until
@@ -175,6 +184,24 @@ pub fn unranked_status(progress: Progress, has_candidates: bool) -> SimilarStatu
 pub async fn request(state: &AppState, mbid: Uuid, may_rank: bool) -> Result<Progress> {
     let can_rank = state.llm.is_some();
     jobs::request(&state.pool, jobs::KIND_SIMILAR, mbid, can_rank, may_rank).await
+}
+
+/// Whether an answer about the artist's similar artists is complete: it is [`jobs::settled`], and
+/// Last.fm supplied none of the stored candidates or ranked edges. One that `limit` leaves out
+/// counts too, because it still changes the scores and order of the others.
+pub async fn complete(state: &AppState, db: &mut PgConnection, mbid: Uuid) -> Result<bool> {
+    if !jobs::settled(&mut *db, jobs::KIND_SIMILAR, mbid, state.llm.is_some()).await? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM similar_candidates
+                            WHERE from_mbid = $1 AND source = 'lastfm')
+            AND NOT EXISTS (SELECT FROM similar_edges
+                            WHERE from_mbid = $1 AND 'lastfm' = ANY(sources))",
+    )
+    .bind(mbid)
+    .fetch_one(db)
+    .await?)
 }
 
 /// Whether a caller with an API key asked for the artist and there is something new to rank.
@@ -205,7 +232,7 @@ pub async fn run_job(state: &AppState, mbid: Uuid) -> Result<Option<MissingSourc
     if !rank_requested(&state.pool, mbid).await? {
         return Ok(missing);
     }
-    let candidates = load_candidates(state, mbid).await?;
+    let candidates = load_candidates(&state.pool, mbid).await?;
     if candidates.is_empty() {
         rank_later(&state.pool, mbid, "NULL").await?;
     } else if llm.take_daily_slot(&state.pool).await? {

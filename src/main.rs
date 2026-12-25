@@ -6,10 +6,8 @@ use liner::{
     llm::Llm,
     ratelimit::RateLimitConfig,
     sources::{fanart::Fanart, lastfm::Lastfm},
-    ApiDoc, AppState,
+    AppState,
 };
-use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -64,11 +62,7 @@ async fn app_state(config: &Config, pool: sqlx::PgPool) -> anyhow::Result<AppSta
 
 async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     let state = app_state(&config, pool).await?;
-    let app = build_router(state.clone()).merge(
-        Scalar::with_url("/scalar", ApiDoc::openapi())
-            .custom_html(include_str!("../res/scalar.html")),
-    );
-
+    let app = build_router(state.clone());
     serve_metrics(config.api_metrics_port, build_metrics_router(state)).await?;
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", config.port)).await?;
     tracing::info!(

@@ -9,7 +9,9 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use super::model::{self, SimilarResponse, SimilarStatus};
-use crate::{artist::model::get_artist, musicbrainz, ratelimit, sources::lastfm, AppState};
+use crate::{
+    artist::model::get_artist, edge_cache, musicbrainz, ratelimit, sources::lastfm, AppState,
+};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct SimilarParams {
@@ -41,29 +43,26 @@ pub async fn get_similar(
     };
     let limit = params.limit.unwrap_or(20).clamp(1, 50);
     match model::lookup(&state, mbid, limit, caller.has_key).await {
-        Ok((status, similar)) => {
+        Ok((status, similar, complete)) => {
             let code = if status == SimilarStatus::Pending {
                 StatusCode::ACCEPTED
             } else {
                 StatusCode::OK
             };
-            let attribution = similar
+            let attribution: Vec<_> = similar
                 .iter()
                 .any(|s| s.sources.iter().any(|source| source == "lastfm"))
                 .then(|| lastfm::attribution(&artist.name, None))
                 .into_iter()
                 .collect();
-            (
-                code,
-                Json(SimilarResponse {
-                    mbid,
-                    name: artist.name,
-                    status,
-                    similar,
-                    attribution,
-                }),
-            )
-                .into_response()
+            let body = SimilarResponse {
+                mbid,
+                name: artist.name,
+                status,
+                similar,
+                attribution,
+            };
+            edge_cache::complete_if(complete, (code, Json(body)))
         }
         Err(e) => {
             tracing::error!("similar lookup for {mbid} failed: {e:#}");

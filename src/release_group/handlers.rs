@@ -1,13 +1,12 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
     response::IntoResponse,
     Json,
 };
 use uuid::Uuid;
 
 use super::model;
-use crate::AppState;
+use crate::{edge_cache, AppState};
 
 #[utoipa::path(
     get, path = "/v1/release-group/{mbid}",
@@ -26,14 +25,14 @@ pub async fn get_release_group(
     match model::get_release_group(&state.mb_api_url, mbid, &state.cache).await {
         Ok(release_group) => {
             let cover = state.cover_art.front(&state.cache, mbid).await;
-            (
-                StatusCode::OK,
+            // No cover can mean that the archive did not answer. Liner looks again within an hour.
+            edge_cache::complete_if(
+                cover.is_some(),
                 Json(model::ReleaseGroupResponse {
                     release_group,
                     cover,
                 }),
             )
-                .into_response()
         }
         Err(e) => crate::musicbrainz::error_response(&e, "release group"),
     }

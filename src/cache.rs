@@ -8,7 +8,9 @@ use crate::{
     sources::{describe, Described},
 };
 
-const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
+pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
+/// For artists and found matches, which cost the most lookups.
+pub const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const SEARCH_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 /// Longest a caller waits for an answer. It covers two lookups in a row, the most one fetch makes.
 /// Without it, a caller could wait on and on for fetches that other callers start and abandon.
@@ -52,7 +54,8 @@ impl Cache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        self.get_or_fetch_with_ttl(key, DEFAULT_TTL, fetch).await
+        self.get_or_fetch_with_ttl(key, |_| DEFAULT_TTL, fetch)
+            .await
     }
 
     pub async fn get_or_fetch_search<T, F, Fut>(&self, key: &str, fetch: F) -> anyhow::Result<T>
@@ -61,13 +64,14 @@ impl Cache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        self.get_or_fetch_with_ttl(key, SEARCH_TTL, fetch).await
+        self.get_or_fetch_with_ttl(key, |_| SEARCH_TTL, fetch).await
     }
 
-    async fn get_or_fetch_with_ttl<T, F, Fut>(
+    /// Keeps the answer for as long as `ttl` says. A failed fetch is never kept.
+    pub async fn get_or_fetch_with_ttl<T, F, Fut>(
         &self,
         key: &str,
-        ttl: Duration,
+        ttl: impl FnOnce(&T) -> Duration,
         fetch: F,
     ) -> anyhow::Result<T>
     where
@@ -82,10 +86,11 @@ impl Cache {
                 return anyhow::Ok(json.into());
             }
 
-            let json = serde_json::to_string(&fetch().await?)?;
+            let fetched = fetch().await?;
+            let json = serde_json::to_string(&fetched)?;
 
             // Best-effort cache write
-            if let Err(e) = self.set(key, &json, ttl).await {
+            if let Err(e) = self.set(key, &json, ttl(&fetched)).await {
                 tracing::warn!("cache write failed for {key}: {e}");
             }
 

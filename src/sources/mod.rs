@@ -191,7 +191,9 @@ impl Gate {
 
 /// When a source that failed is asked again for the same artist.
 const FAILED_SOURCE_RETRY: Duration = Duration::from_secs(15 * 60);
-const REFUSED_SOURCE_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
+/// The longest of these waits. `lastfm_cap::trim` leaves schedules alone that are due within it, so
+/// it must stay shorter than [`crate::edge_cache::MAX_AGE`].
+pub const REFUSED_SOURCE_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Sources a job could not reach. The job still counts as done. The first request for the
 /// artist after `retry_in` queues another job to fill the gap.

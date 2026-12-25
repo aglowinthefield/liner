@@ -13,13 +13,13 @@ mod common;
 
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
-use common::{redis_url, RedisProxy};
+use common::{assert_redis_keeps, redis_url, RedisProxy};
 use futures::future::join_all;
 use http_body_util::BodyExt;
 use liner::{build_router, cache::Cache, AppState};
@@ -64,7 +64,8 @@ impl Mirror {
     }
 }
 
-/// A router in front of a fake mirror whose every album search finds "Album" by "Band".
+/// A router in front of a fake mirror whose album searches find "Album" by "Band". Only a search
+/// for "Nothing" finds nothing, and one for "Weak" gives "Album" a low score.
 async fn liner() -> (Router, Arc<Mirror>) {
     liner_with_redis(&redis_url()).await
 }
@@ -74,13 +75,24 @@ async fn liner_with_redis(redis_url: &str) -> (Router, Arc<Mirror>) {
     let fake = Router::new()
         .route(
             "/ws/2/release-group",
-            get(|State(m): State<Arc<Mirror>>| async move {
-                m.answer(json!({"release-groups": [{
-                    "id": ARTIST, "title": "Album", "score": 100,
-                    "artist-credit": [{"name": "Band", "artist": {"id": ARTIST}}]
-                }]}))
-                .await
-            }),
+            get(
+                |State(m): State<Arc<Mirror>>, RawQuery(query): RawQuery| async move {
+                    let query = query.unwrap_or_default();
+                    let score = if query.contains("Weak") { 50 } else { 100 };
+                    let mut found = vec![json!({
+                        "id": ARTIST, "title": "Album", "score": score,
+                        "artist-credit": [{"name": "Band", "artist": {"id": ARTIST}}]
+                    })];
+                    if query.contains("Nothing") {
+                        found.clear();
+                    }
+                    m.answer(json!({"release-groups": found})).await
+                },
+            ),
+        )
+        .route(
+            "/ws/2/artist",
+            get(|| async { Json(json!({"artists": []})) }),
         )
         .route(
             "/ws/2/label/{id}",
@@ -198,6 +210,14 @@ async fn a_failed_search_is_not_an_answer() {
     let (status, body) = post(&app, "/v1/match/batch", batch.clone()).await;
     assert_eq!(status, 200);
     assert_eq!(body["matches"][0]["lookup_failed"], true);
+    let search = Request::get(format!("/v1/search?q={band}"));
+    let res = app
+        .clone()
+        .oneshot(search.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 500);
+    assert_eq!(res.headers()["cache-control"], "no-store");
 
     mirror.failing.store(false, SeqCst);
     let (_, body) = post(&app, "/v1/match/batch", batch).await;
@@ -290,5 +310,33 @@ async fn requests_stay_quick_while_redis_is_down() {
         let started = Instant::now();
         assert_eq!(match_album(&app, &new_band()).await.0, 200);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+}
+
+/// MusicBrainz can gain an album at any time, so a miss must not stay for as long as a match.
+#[tokio::test]
+async fn only_a_found_match_is_kept_for_long() {
+    let (app, _) = liner().await;
+    for (album, status, days, cache_control) in [
+        ("Album", "confident", 7, "public, max-age=86400"),
+        ("Other", "ambiguous", 1, "no-store"),
+        ("Weak", "not_found", 1, "no-store"),
+        ("Nothing", "not_found", 1, "no-store"),
+    ] {
+        let band = new_band();
+        let uri = format!("/v1/match?artist={band}&album={album}");
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.headers()["cache-control"], cache_control, "{album}");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"], status, "{album}");
+
+        let searched = json!([band.to_lowercase(), album.to_lowercase()]);
+        assert_redis_keeps(&format!("liner:match:v4:{searched}"), days).await;
+        if status != "confident" {
+            let by_name = format!("liner:match:artist:v3:artist:\"{band}\"");
+            assert_redis_keeps(&by_name, 1).await;
+        }
     }
 }

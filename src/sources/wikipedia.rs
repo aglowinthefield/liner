@@ -34,16 +34,18 @@ pub struct Picture {
     pub height: Option<i32>,
 }
 
+/// MediaWiki sends most API errors with HTTP 200 and an `error` object instead of `entities`, so
+/// `entities` must be there.
 #[derive(Deserialize)]
 struct WbEntities {
-    #[serde(default)]
     entities: std::collections::HashMap<String, WbEntity>,
 }
 
 #[derive(Deserialize)]
 struct WbEntity {
-    #[serde(default)]
-    sitelinks: std::collections::HashMap<String, WbSitelink>,
+    sitelinks: Option<std::collections::HashMap<String, WbSitelink>>,
+    /// Set instead of `sitelinks` for an item that was deleted.
+    missing: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -56,7 +58,6 @@ struct RestSummary {
     #[serde(rename = "type")]
     kind: Option<String>,
     title: String,
-    #[serde(default)]
     extract: String,
     content_urls: Option<ContentUrls>,
     thumbnail: Option<Picture>,
@@ -109,13 +110,16 @@ impl Wikipedia {
             ]);
         let resp = super::send("wikidata", request).await?;
         super::check_status("wikidata", resp.status())?;
-        let entities: WbEntities = super::read_json("wikidata", resp).await?;
-
-        let Some(title) = entities
+        let mut answer: WbEntities = super::read_json("wikidata", resp).await?;
+        let entity = answer
             .entities
-            .get(qid)
-            .and_then(|e| e.sitelinks.get("enwiki"))
-            .map(|s| s.title.clone())
+            .remove(qid)
+            .filter(|e| e.sitelinks.is_some() || e.missing.is_some())
+            .ok_or_else(|| super::unreadable("wikidata"))?;
+
+        let Some(WbSitelink { title }) = entity
+            .sitelinks
+            .and_then(|mut links| links.remove("enwiki"))
         else {
             return Ok(None);
         };

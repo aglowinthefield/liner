@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     artist::model::get_artist,
-    jobs,
+    db, jobs,
     sources::{
         self,
         fanart::Fanart,
@@ -74,24 +74,27 @@ pub enum EnrichmentStatus {
     /// Everything liner could find is in the response. If a source was down, a later request
     /// may return more.
     Complete,
-    /// The last job failed. Liner retries after an hour.
+    /// The last job failed, or its state could not be read. A request after an hour can start
+    /// another job.
     Failed,
 }
 
 /// What is stored for the artist now. Queues a job to fetch more if one is due, so the response
-/// never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv.
-pub async fn lookup(state: &AppState, mbid: Uuid) -> (Enrichment, EnrichmentStatus) {
+/// never waits on Wikidata, Wikipedia, Last.fm, or fanart.tv. The last value is whether the answer
+/// is complete and [`jobs::settled`].
+pub async fn lookup(state: &AppState, mbid: Uuid) -> (Enrichment, EnrichmentStatus, bool) {
     // Before the data is read, so a job that finishes in between can't make an answer without
     // its results look complete.
     let status = status(state, mbid).await.unwrap_or_else(|e| {
         tracing::warn!("checking the enrichment of {mbid} failed: {e}");
         EnrichmentStatus::Failed
     });
-    let stored = load(state, mbid).await.unwrap_or_else(|e| {
+    let (stored, settled) = load(state, mbid).await.unwrap_or_else(|e| {
         tracing::warn!("loading stored enrichment for {mbid} failed: {e}");
-        Enrichment::default()
+        (Enrichment::default(), false)
     });
-    (stored, status)
+    let settled = settled && status == EnrichmentStatus::Complete;
+    (stored, status, settled)
 }
 
 async fn status(state: &AppState, mbid: Uuid) -> anyhow::Result<EnrichmentStatus> {
@@ -266,24 +269,27 @@ async fn ensure_fanart(state: &AppState, fanart: &Fanart, mbid: Uuid) -> anyhow:
     Ok(())
 }
 
-async fn load(state: &AppState, mbid: Uuid) -> anyhow::Result<Enrichment> {
+/// What is stored, and whether it is [`jobs::settled`].
+async fn load(state: &AppState, mbid: Uuid) -> anyhow::Result<(Enrichment, bool)> {
+    let mut db = db::snapshot(&state.pool).await?;
+    let settled = jobs::settled(&mut *db, jobs::KIND_ENRICH, mbid, false).await?;
     let bios: Vec<Bio> = sqlx::query_as(
         "SELECT source, lang, summary, url, license FROM artist_bios WHERE mbid = $1",
     )
     .bind(mbid)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *db)
     .await?;
     let images: Vec<Image> = sqlx::query_as(
         "SELECT kind, url, source, width, height FROM images WHERE mbid = $1 AND entity_type = 'artist'
          ORDER BY source, kind DESC",
     )
     .bind(mbid)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *db)
     .await?;
     let tags: Vec<String> =
         sqlx::query_scalar("SELECT name FROM artist_tags WHERE mbid = $1 ORDER BY position")
             .bind(mbid)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *db)
             .await?;
     // Prefer the Wikipedia bio: it is usually longer and better sourced.
     let bio = bios
@@ -295,12 +301,13 @@ async fn load(state: &AppState, mbid: Uuid) -> anyhow::Result<Enrichment> {
         .into_iter()
         .find(|b| b.source == "lastfm")
         .and_then(|b| b.url);
-    Ok(Enrichment {
+    let stored = Enrichment {
         bio,
         images,
         tags,
         lastfm_url,
-    })
+    };
+    Ok((stored, settled))
 }
 
 /// Replaces what `source` previously stored for the artist.

@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{cache::Cache, musicbrainz};
+use crate::{
+    cache::{Cache, WEEK},
+    musicbrainz,
+};
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ArtistDetail {
@@ -103,9 +106,11 @@ struct WsReleaseGroupEntry {
 pub async fn get_artist(base_url: &str, mbid: Uuid, cache: &Cache) -> Result<ArtistDetail> {
     let base_url = base_url.to_string();
     cache
-        .get_or_fetch(&format!("liner:artist:{mbid}"), || {
-            fetch_artist(&base_url, mbid)
-        })
+        .get_or_fetch_with_ttl(
+            &format!("liner:artist:{mbid}"),
+            |_| WEEK,
+            || fetch_artist(&base_url, mbid),
+        )
         .await
 }
 
